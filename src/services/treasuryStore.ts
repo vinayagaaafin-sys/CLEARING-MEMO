@@ -559,6 +559,30 @@ export function resetTreasuryState(): TreasuryState {
   return fresh;
 }
 
+export function subscribeToLocalTreasuryUpdates(
+  onUpdate: (nextState: TreasuryState) => void
+): () => void {
+  if (typeof window === 'undefined') return () => {};
+
+  const handleStorage = (event: StorageEvent) => {
+    if (event.key !== STORAGE_KEY || !event.newValue) return;
+    try {
+      const parsed = JSON.parse(event.newValue) as unknown;
+      const normalized = normalizeTreasuryState(parsed);
+      if (normalized) {
+        onUpdate(normalized);
+      }
+    } catch {
+      // Ignore malformed storage events
+    }
+  };
+
+  window.addEventListener('storage', handleStorage);
+  return () => {
+    window.removeEventListener('storage', handleStorage);
+  };
+}
+
 export interface BackupExportResult {
   filename: string;
   companyCount: number;

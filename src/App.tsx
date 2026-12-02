@@ -54,12 +54,6 @@ import { SettingsView } from './components/SettingsView';
 import { SystemAuditLogView } from './components/SystemAuditLogView';
 import { deleteDocumentBlob } from './services/documentBlobStore';
 import {
-  loadTreasuryStateFromSupabase,
-  replaceTreasuryStateInSupabase,
-  subscribeToTreasurySync,
-  syncTreasuryStateDiff,
-} from './services/supabaseTreasurySync';
-import {
   appendDeduplicatedDayBookEntries,
   buildDayBookDedupeKey,
   exportFullBackupJson,
@@ -68,6 +62,7 @@ import {
   ParsedBackupResult,
   resetTreasuryState,
   saveTreasuryState,
+  subscribeToLocalTreasuryUpdates,
 } from './services/treasuryStore';
 import {
   BankHoliday,
@@ -157,10 +152,7 @@ export default function App() {
     (Extract<ParsedBackupResult, { ok: true }> & { fileName: string }) | null
   >(null);
 
-  const prevStateRef = useRef<TreasuryState>(state);
-  const lastRemoteAppliedStateRef = useRef<TreasuryState | null>(null);
-  const supabaseHydratedRef = useRef(false);
-  const pendingLocalEditBeforeHydrationRef = useRef(false);
+  const skipNextLocalSaveRef = useRef(false);
 
   const resolveDeepLinkDocument = (targetState: TreasuryState) => {
     if (typeof window === 'undefined') return;
@@ -176,9 +168,7 @@ export default function App() {
     if (targetComp && foundDoc) {
       setState((prev) => {
         if (prev.activeCompanyId === targetComp.id) return prev;
-        const next = { ...prev, activeCompanyId: targetComp.id };
-        lastRemoteAppliedStateRef.current = next;
-        return next;
+        return { ...prev, activeCompanyId: targetComp.id };
       });
       setCustomerNavSelection({
         customerKey: foundDoc.customerKey,
@@ -190,60 +180,20 @@ export default function App() {
   };
 
   useEffect(() => {
-    const prev = prevStateRef.current;
-    prevStateRef.current = state;
+    if (skipNextLocalSaveRef.current) {
+      skipNextLocalSaveRef.current = false;
+      return;
+    }
     saveTreasuryState(state);
-
-    if (lastRemoteAppliedStateRef.current === state) {
-      lastRemoteAppliedStateRef.current = null;
-      return;
-    }
-
-    if (!supabaseHydratedRef.current) {
-      if (prev !== state) {
-        pendingLocalEditBeforeHydrationRef.current = true;
-      }
-      return;
-    }
-
-    if (prev !== state) {
-      void syncTreasuryStateDiff(prev, state);
-    }
   }, [state]);
 
-  // Hydrate from Supabase and subscribe to cross-device Realtime updates
+  // Keep open browser tabs on the same origin synchronized via localStorage events
   useEffect(() => {
-    let active = true;
-    const initialSnapshot = state;
-
-    void loadTreasuryStateFromSupabase(initialSnapshot).then((remoteState) => {
-      if (!active) return;
-      supabaseHydratedRef.current = true;
-      if (
-        remoteState &&
-        !pendingLocalEditBeforeHydrationRef.current
-      ) {
-        lastRemoteAppliedStateRef.current = remoteState;
-        setState(remoteState);
-        resolveDeepLinkDocument(remoteState);
-      } else if (pendingLocalEditBeforeHydrationRef.current) {
-        pendingLocalEditBeforeHydrationRef.current = false;
-        void syncTreasuryStateDiff(initialSnapshot, prevStateRef.current);
-      }
+    const unsubscribe = subscribeToLocalTreasuryUpdates((nextState) => {
+      skipNextLocalSaveRef.current = true;
+      setState(nextState);
     });
-
-    const unsubscribe = subscribeToTreasurySync((remoteState) => {
-      if (!active) return;
-      lastRemoteAppliedStateRef.current = remoteState;
-      setState(remoteState);
-    });
-
-    return () => {
-      active = false;
-      unsubscribe();
-    };
-    // Run once on initial mount
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    return unsubscribe;
   }, []);
 
   // Support secure document share links (?doc=...&company=...&token=...)
@@ -2316,9 +2266,7 @@ export default function App() {
 
   const handleResetDemoData = () => {
     const fresh = resetTreasuryState();
-    lastRemoteAppliedStateRef.current = fresh;
     setState(fresh);
-    void replaceTreasuryStateInSupabase(fresh);
     setEditingCheque(null);
     setActiveModule('dashboard');
   };
@@ -2351,15 +2299,13 @@ export default function App() {
   const handleConfirmRestoreBackup = () => {
     if (!pendingRestore) return;
     const restored = pendingRestore.state;
-    lastRemoteAppliedStateRef.current = restored;
     setState(restored);
     saveTreasuryState(restored);
-    void replaceTreasuryStateInSupabase(restored);
     setEditingCheque(null);
     setCustomerNavSelection(null);
     setBackupNotice({
       type: 'success',
-      message: `Backup restored & synced from "${pendingRestore.fileName}" — ${pendingRestore.companyCount} ${pendingRestore.companyCount === 1 ? 'company' : 'companies'}, ${pendingRestore.batchCount} batches, ${pendingRestore.chequeCount} cheques, and ${pendingRestore.dayBookCount} Day Book entries loaded.`,
+      message: `Backup restored locally from "${pendingRestore.fileName}" — ${pendingRestore.companyCount} ${pendingRestore.companyCount === 1 ? 'company' : 'companies'}, ${pendingRestore.batchCount} batches, ${pendingRestore.chequeCount} cheques, and ${pendingRestore.dayBookCount} Day Book entries loaded.`,
     });
     setPendingRestore(null);
   };

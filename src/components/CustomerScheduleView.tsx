@@ -11,11 +11,13 @@ import {
   Download,
   Edit3,
   FileImage,
+  Landmark,
   Plus,
   RefreshCw,
   Search,
   Sparkles,
   Trash2,
+  X,
 } from 'lucide-react';
 import { MAJOR_INDIAN_BANKS } from '../data/indianBanks';
 import {
@@ -34,11 +36,7 @@ import {
   resolveEffectiveWorkingDate,
   toIsoDate,
 } from '../utils/bankHolidays';
-import {
-  buildCustomerDirectory,
-  getCustomerKey,
-  resolveInstallmentPaidInfo,
-} from '../utils/customerHelpers';
+import { resolveInstallmentPaidInfo } from '../utils/customerHelpers';
 import { formatIndianDate, formatINR } from '../utils/indianCurrency';
 import {
   calculateLoanScheme,
@@ -50,7 +48,10 @@ import {
   round2,
   SCHEDULE_FREQUENCY_OPTIONS,
 } from '../utils/loanCalculator';
-import { generateCustomerStatementPdf } from '../utils/pdfCustomerStatementGenerator';
+import {
+  formatPayeeDisplayName,
+  generateCustomerSchedulePdf,
+} from '../utils/pdfCustomerScheduleGenerator';
 import {
   DailyDepositScheduleWidget,
   SendToClearingSelection,
@@ -99,6 +100,20 @@ export function CustomerScheduleView({
   const [expandedScheduleId, setExpandedScheduleId] = useState<string | null>(
     null
   );
+  const [selectedPayeeAccountId, setSelectedPayeeAccountId] = useState<string>(
+    () => bankAccounts.find((b) => b.isDefault)?.id || bankAccounts[0]?.id || ''
+  );
+  const [pdfExportTarget, setPdfExportTarget] =
+    useState<CustomerChequeSchedule | null>(null);
+  const [pdfExportPayeeAccountId, setPdfExportPayeeAccountId] = useState<string>(
+    () => bankAccounts.find((b) => b.isDefault)?.id || bankAccounts[0]?.id || ''
+  );
+  const [pdfNotice, setPdfNotice] = useState<{
+    filename: string;
+    blobUrl: string;
+    customerName: string;
+    payeeName: string;
+  } | null>(null);
 
   // Customer & Loan particulars
   const [customerName, setCustomerName] = useState('');
@@ -700,8 +715,8 @@ export function CustomerScheduleView({
     [cheques]
   );
 
-  const handleDownloadCustomerPdfFromSchedule = (sch: CustomerChequeSchedule) => {
-    const workspace: CompanyWorkspace = company || {
+  const buildActiveWorkspace = (): CompanyWorkspace =>
+    company || {
       id: 'active',
       profile: {
         companyName: 'Corporate Treasury',
@@ -726,19 +741,57 @@ export function CustomerScheduleView({
       bankHolidays: holidays,
     };
 
-    const directory = buildCustomerDirectory(workspace);
-    const targetKey = getCustomerKey(sch.customerCode, sch.customerName);
-    const normalizedName = sch.customerName.trim().toLowerCase();
-    const matched =
-      directory.find((c) => c.customerKey === targetKey) ||
-      directory.find(
-        (c) => c.profile.partyName.trim().toLowerCase() === normalizedName
-      ) ||
-      directory.find((c) => c.schedules.some((s) => s.id === sch.id));
-
-    if (matched) {
-      generateCustomerStatementPdf(workspace, matched);
+  const resolveValidPayeeAccountId = (preferredId?: string) => {
+    if (preferredId && bankAccounts.some((b) => b.id === preferredId)) {
+      return preferredId;
     }
+    if (
+      selectedPayeeAccountId &&
+      bankAccounts.some((b) => b.id === selectedPayeeAccountId)
+    ) {
+      return selectedPayeeAccountId;
+    }
+    return bankAccounts.find((b) => b.isDefault)?.id || bankAccounts[0]?.id || '';
+  };
+
+  const openSchedulePdfExportModal = (sch: CustomerChequeSchedule) => {
+    setPdfExportPayeeAccountId(
+      resolveValidPayeeAccountId(
+        selectedPayeeAccountId || sch.companyBankAccountId
+      )
+    );
+    setPdfExportTarget(sch);
+  };
+
+  const handleConfirmGenerateSchedulePdf = () => {
+    if (!pdfExportTarget) return;
+    const workspace = buildActiveWorkspace();
+    const chosenAcc =
+      bankAccounts.find((b) => b.id === pdfExportPayeeAccountId) || null;
+    const payeeName = formatPayeeDisplayName(
+      workspace.profile.companyName,
+      chosenAcc
+    );
+
+    if (pdfNotice?.blobUrl) {
+      URL.revokeObjectURL(pdfNotice.blobUrl);
+    }
+
+    const result = generateCustomerSchedulePdf({
+      company: workspace,
+      schedule: pdfExportTarget,
+      selectedPayeeAccount: chosenAcc,
+      payeeNameOverride: payeeName,
+    });
+
+    setSelectedPayeeAccountId(pdfExportPayeeAccountId);
+    setPdfNotice({
+      filename: result.filename,
+      blobUrl: result.blobUrl,
+      customerName: pdfExportTarget.customerName,
+      payeeName,
+    });
+    setPdfExportTarget(null);
   };
 
   const filteredSchedules = useMemo(() => {
@@ -1629,27 +1682,90 @@ export function CustomerScheduleView({
 
       {/* Saved Customer Schedules Directory */}
       <section className="bg-white border border-[#D9E2EC] rounded-lg overflow-hidden shadow-xs">
-        <div className="px-5 py-4 border-b border-[#D9E2EC] bg-[#F4F7FA] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div className="px-5 py-4 border-b border-[#D9E2EC] bg-[#F4F7FA] flex flex-col lg:flex-row lg:items-center justify-between gap-3">
           <div>
             <h3 className="text-sm font-semibold text-[#102A43]">
               Customer PDC / Loan Schedules ({schedules.length})
             </h3>
             <p className="text-xs text-[#627D98]">
-              Click any schedule to inspect loan principal/interest splits, holiday shifts, and clearing batch status.
+              Select Payee Name from saved company bank accounts, inspect dues, or export the CUS SCH PDF.
             </p>
           </div>
 
-          <div className="relative w-full sm:w-72">
-            <Search className="w-3.5 h-3.5 text-[#627D98] absolute left-3 top-1/2 -translate-y-1/2" />
-            <input
-              type="text"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Search customer, loan ref, cheque #..."
-              className="w-full pl-8 pr-3 py-1.5 text-xs border border-[#D9E2EC] rounded-md bg-white text-[#243B53] placeholder:text-[#627D98] focus:outline-none focus:ring-2 focus:ring-[#14B8A6]/30 focus:border-[#176B87]"
-            />
+          <div className="flex flex-wrap items-center gap-2.5">
+            <div className="flex items-center gap-2">
+              <label
+                htmlFor="schedule-payee-select"
+                className="text-[11px] font-semibold text-[#243B53] whitespace-nowrap"
+              >
+                Payee Name (PDF):
+              </label>
+              <select
+                id="schedule-payee-select"
+                value={resolveValidPayeeAccountId(selectedPayeeAccountId)}
+                onChange={(e) => setSelectedPayeeAccountId(e.target.value)}
+                className="px-2.5 py-1.5 text-xs border border-[#D9E2EC] rounded-md bg-white text-[#102A43] max-w-[260px] focus:outline-none focus:ring-2 focus:ring-[#14B8A6]/30 focus:border-[#176B87]"
+              >
+                {bankAccounts.length === 0 ? (
+                  <option value="">
+                    {company?.profile.companyName || 'Corporate Treasury'}
+                  </option>
+                ) : (
+                  bankAccounts.map((acc) => (
+                    <option key={acc.id} value={acc.id}>
+                      {formatPayeeDisplayName(
+                        company?.profile.companyName || '',
+                        acc
+                      )}
+                    </option>
+                  ))
+                )}
+              </select>
+            </div>
+
+            <div className="relative w-full sm:w-64">
+              <Search className="w-3.5 h-3.5 text-[#627D98] absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Search customer, loan ref, cheque #..."
+                className="w-full pl-8 pr-3 py-1.5 text-xs border border-[#D9E2EC] rounded-md bg-white text-[#243B53] placeholder:text-[#627D98] focus:outline-none focus:ring-2 focus:ring-[#14B8A6]/30 focus:border-[#176B87]"
+              />
+            </div>
           </div>
         </div>
+
+        {pdfNotice && (
+          <div className="px-5 py-2.5 bg-[#16A34A]/10 border-b border-[#16A34A]/30 text-xs text-[#102A43] flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <CheckCircle2 className="w-4 h-4 text-[#16A34A] shrink-0" />
+              <span>
+                Generated CUS SCH PDF{' '}
+                <strong className="font-mono-num">{pdfNotice.filename}</strong>{' '}
+                for <strong>{pdfNotice.customerName}</strong> (Payee:{' '}
+                <strong>{pdfNotice.payeeName}</strong>)
+              </span>
+            </div>
+            <div className="flex items-center gap-3">
+              <a
+                href={pdfNotice.blobUrl}
+                download={pdfNotice.filename}
+                className="font-semibold text-[#16A34A] underline hover:text-[#102A43]"
+              >
+                Download again
+              </a>
+              <button
+                type="button"
+                onClick={() => setPdfNotice(null)}
+                className="p-0.5 text-[#627D98] hover:text-[#102A43]"
+                aria-label="Dismiss PDF notice"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
 
         {filteredSchedules.length === 0 ? (
           <div className="py-12 px-5 text-center space-y-3">
@@ -1786,9 +1902,9 @@ export function CustomerScheduleView({
                     <div className="flex items-center gap-2 shrink-0">
                       <button
                         type="button"
-                        onClick={() => handleDownloadCustomerPdfFromSchedule(sch)}
+                        onClick={() => openSchedulePdfExportModal(sch)}
                         className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-[#176B87] rounded-md hover:bg-[#102A43] transition-colors whitespace-nowrap"
-                        title={`Download PDF Statement for ${sch.customerName}`}
+                        title={`Export CUS SCH PDF for ${sch.customerName}`}
                       >
                         <Download className="w-3.5 h-3.5" />
                         <span>Download PDF</span>
@@ -1849,13 +1965,11 @@ export function CustomerScheduleView({
                           </div>
                           <button
                             type="button"
-                            onClick={() =>
-                              handleDownloadCustomerPdfFromSchedule(sch)
-                            }
+                            onClick={() => openSchedulePdfExportModal(sch)}
                             className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-semibold text-[#243B53] bg-white border border-[#D9E2EC] rounded hover:bg-[#F4F7FA] whitespace-nowrap"
                           >
                             <Download className="w-3 h-3 text-[#176B87]" />
-                            <span>Download Customer Statement PDF</span>
+                            <span>Download CUS SCH PDF</span>
                           </button>
                         </div>
 
@@ -1967,6 +2081,137 @@ export function CustomerScheduleView({
           </div>
         )}
       </section>
+
+      {/* Pre-Export Modal: Choose Payee Name from Saved Company Bank Accounts */}
+      {pdfExportTarget && (() => {
+        const exportTotalDue = round2(
+          pdfExportTarget.totalPayable ??
+            (pdfExportTarget.cheques || []).reduce(
+              (s, c) => s + (c.amount || 0),
+              0
+            )
+        );
+        const exportLoanAmt = round2(
+          pdfExportTarget.principalAmount !== undefined &&
+            pdfExportTarget.principalAmount > 0
+            ? pdfExportTarget.principalAmount
+            : exportTotalDue
+        );
+        const selectedBankObj = bankAccounts.find(
+          (b) => b.id === pdfExportPayeeAccountId
+        );
+
+        return (
+          <div
+            className="fixed inset-0 z-50 bg-[#102A43]/60 flex items-center justify-center p-4"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="cus-sch-pdf-modal-title"
+          >
+            <div className="bg-white border border-[#D9E2EC] rounded-lg max-w-md w-full overflow-hidden shadow-xl">
+              <div className="px-5 py-3.5 border-b border-[#D9E2EC] bg-[#F4F7FA] flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2">
+                  <Landmark className="w-4 h-4 text-[#176B87]" aria-hidden="true" />
+                  <h3
+                    id="cus-sch-pdf-modal-title"
+                    className="text-sm font-semibold text-[#102A43]"
+                  >
+                    Export Customer Schedule (CUS SCH) PDF
+                  </h3>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setPdfExportTarget(null)}
+                  className="p-1 text-[#627D98] hover:text-[#102A43] rounded"
+                  aria-label="Close export modal"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="p-5 space-y-4">
+                <div className="p-3.5 bg-[#F4F7FA] border border-[#D9E2EC] rounded-md space-y-2 text-xs">
+                  <div className="flex items-center justify-between gap-3">
+                    <span className="text-[#627D98]">Cus Name:</span>
+                    <strong className="text-[#102A43] text-right">
+                      {pdfExportTarget.customerName}
+                    </strong>
+                  </div>
+                  <div className="flex items-center justify-between gap-3">
+                    <span className="text-[#627D98]">Loan Amt:</span>
+                    <strong className="font-mono-num text-[#102A43]">
+                      {formatINR(exportLoanAmt)}
+                    </strong>
+                  </div>
+                  <div className="flex items-center justify-between gap-3">
+                    <span className="text-[#627D98]">Schedule Dues:</span>
+                    <span className="font-mono-num text-[#243B53]">
+                      {pdfExportTarget.cheques.length} Installments
+                    </span>
+                  </div>
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="modal-payee-account-select"
+                    className="block text-xs font-semibold text-[#243B53] mb-1.5"
+                  >
+                    Select Payee Name (Saved Company Bank Accounts)
+                  </label>
+                  <select
+                    id="modal-payee-account-select"
+                    value={pdfExportPayeeAccountId}
+                    onChange={(e) => setPdfExportPayeeAccountId(e.target.value)}
+                    className="w-full px-3 py-2 text-xs border border-[#D9E2EC] rounded-md bg-white text-[#102A43] focus:outline-none focus:ring-2 focus:ring-[#14B8A6]/30 focus:border-[#176B87]"
+                  >
+                    {bankAccounts.length === 0 ? (
+                      <option value="">
+                        {company?.profile.companyName || 'Corporate Treasury'}
+                      </option>
+                    ) : (
+                      bankAccounts.map((acc) => (
+                        <option key={acc.id} value={acc.id}>
+                          {formatPayeeDisplayName(
+                            company?.profile.companyName || '',
+                            acc
+                          )}
+                        </option>
+                      ))
+                    )}
+                  </select>
+                  {selectedBankObj && (
+                    <p className="text-[11px] text-[#627D98] mt-1.5">
+                      {selectedBankObj.accountType} · IFSC:{' '}
+                      <span className="font-mono-num text-[#243B53]">
+                        {selectedBankObj.ifscCode}
+                      </span>{' '}
+                      · {selectedBankObj.branchName}
+                    </p>
+                  )}
+                </div>
+              </div>
+
+              <div className="px-5 py-3.5 border-t border-[#D9E2EC] bg-[#F4F7FA] flex items-center justify-end gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => setPdfExportTarget(null)}
+                  className="px-4 py-2 text-xs font-medium text-[#243B53] bg-white border border-[#D9E2EC] rounded-md hover:bg-[#F4F7FA]"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={handleConfirmGenerateSchedulePdf}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-[#102A43] bg-[#14B8A6] rounded-md hover:bg-[#0D9488] transition-colors"
+                >
+                  <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>Generate &amp; Download PDF</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 }
