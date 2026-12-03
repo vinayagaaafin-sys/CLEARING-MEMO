@@ -119,6 +119,7 @@ export interface ReconcileClearedCandidate {
 
 export interface StatementParseResult {
   fileName: string;
+  fileHash: string;
   fileType: 'EXCEL' | 'CSV' | 'PDF';
   totalRowsParsed: number;
   returnRowsDetected: number;
@@ -131,7 +132,34 @@ export interface StatementParseResult {
   ignoredDuplicateRows: ParsedStatementRow[];
   statementOpeningBalance?: number;
   statementClosingBalance?: number;
+  statementStartDate?: string;
+  statementEndDate?: string;
   statementClosingDate?: string;
+}
+
+export async function computeBufferSha256(buffer: ArrayBuffer): Promise<string> {
+  if (typeof crypto !== 'undefined' && crypto.subtle) {
+    const hashBuffer = await crypto.subtle.digest('SHA-256', buffer);
+    return Array.from(new Uint8Array(hashBuffer))
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+  }
+  // Fallback deterministic fingerprint if WebCrypto subtle is unavailable
+  const bytes = new Uint8Array(buffer);
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < bytes.length; i++) {
+    h1 ^= bytes[i];
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= bytes[i] + i;
+    h2 = Math.imul(h2, 0x85ebca6b);
+  }
+  return `${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}-${bytes.length}`;
+}
+
+export async function computeFileSha256(file: File): Promise<string> {
+  const buf = await file.arrayBuffer();
+  return computeBufferSha256(buf);
 }
 
 const WHOLE_WORD_RETURN_REGEX =
@@ -1581,13 +1609,14 @@ export async function parseAndReconcileBankStatement(
 ): Promise<StatementParseResult> {
   const ext = file.name.split('.').pop()?.toLowerCase() || '';
   const buffer = await file.arrayBuffer();
+  const fileHash = await computeBufferSha256(buffer.slice(0));
 
   let fileType: 'EXCEL' | 'CSV' | 'PDF' = 'CSV';
   let parsedRows: ParsedStatementRow[] = [];
 
   if (ext === 'pdf') {
     fileType = 'PDF';
-    const lines = await parsePdfToLines(buffer);
+    const lines = await parsePdfToLines(buffer.slice(0));
     parsedRows = parsePdfLines(lines);
   } else {
     fileType = ext === 'csv' ? 'CSV' : 'EXCEL';
@@ -1620,6 +1649,9 @@ export async function parseAndReconcileBankStatement(
   const datedTxRows = transactionRows.filter(
     (r) => r.hasValidDate && r.amount > 0
   );
+  const sortedDates = datedTxRows.map((r) => r.txnDate).sort();
+  const statementStartDate =
+    openingSummaryRow?.txnDate || sortedDates[0] || todayFallback;
   const isDescending =
     datedTxRows.length >= 2 &&
     datedTxRows[0].txnDate > datedTxRows[datedTxRows.length - 1].txnDate;
@@ -1639,10 +1671,9 @@ export async function parseAndReconcileBankStatement(
   const statementClosingDate =
     closingSummaryRow?.txnDate ||
     lastChronoBalanceRow?.txnDate ||
-    (isDescending
-      ? datedTxRows[0]?.txnDate
-      : datedTxRows[datedTxRows.length - 1]?.txnDate) ||
+    sortedDates[sortedDates.length - 1] ||
     todayFallback;
+  const statementEndDate = statementClosingDate;
 
   let statementOpeningBalance = openingSummaryRow?.runningBalance;
   if (
@@ -2026,6 +2057,7 @@ export async function parseAndReconcileBankStatement(
 
   return {
     fileName: file.name,
+    fileHash,
     fileType,
     totalRowsParsed: transactionRows.length,
     returnRowsDetected: returnRowsRaw.length,
@@ -2038,6 +2070,8 @@ export async function parseAndReconcileBankStatement(
     ignoredDuplicateRows,
     statementOpeningBalance,
     statementClosingBalance,
+    statementStartDate,
+    statementEndDate,
     statementClosingDate,
   };
 }

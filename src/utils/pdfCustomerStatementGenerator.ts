@@ -78,8 +78,10 @@ function getScheduleTotals(
 
 export function generateCustomerStatementPdf(
   company: CompanyWorkspace,
-  customer: CustomerSummaryItem
+  customer: CustomerSummaryItem,
+  options?: { includeChequeNumber?: boolean }
 ): { filename: string; blobUrl: string } {
+  const includeChequeNumber = options?.includeChequeNumber ?? true;
   const pdf = new jsPDF({
     orientation: 'portrait',
     unit: 'mm',
@@ -468,17 +470,29 @@ export function generateCustomerStatementPdf(
     );
     y += 9;
   } else {
-    const instCols = [
-      { label: 'Inst #', x: LEFT, w: 12, align: 'center' as const },
-      { label: 'Due Date', x: LEFT + 12, w: 22, align: 'left' as const },
-      { label: 'Deposit Date', x: LEFT + 34, w: 22, align: 'left' as const },
-      { label: 'Cheque No', x: LEFT + 56, w: 21, align: 'left' as const },
-      { label: 'Principal (Rs.)', x: LEFT + 77, w: 24, align: 'right' as const },
-      { label: 'Interest (Rs.)', x: LEFT + 101, w: 21, align: 'right' as const },
-      { label: 'Due Amt (Rs.)', x: LEFT + 122, w: 23, align: 'right' as const },
-      { label: 'Paid Status', x: LEFT + 145, w: 20, align: 'left' as const },
-      { label: 'Balance (Rs.)', x: LEFT + 165, w: 21, align: 'right' as const },
-    ];
+    const instCols = includeChequeNumber
+      ? [
+          { key: 'inst', label: 'Inst #', x: LEFT, w: 12, align: 'center' as const },
+          { key: 'due', label: 'Due Date', x: LEFT + 12, w: 22, align: 'left' as const },
+          { key: 'dep', label: 'Deposit Date', x: LEFT + 34, w: 22, align: 'left' as const },
+          { key: 'chqno', label: 'Cheque No', x: LEFT + 56, w: 21, align: 'left' as const },
+          { key: 'prin', label: 'Principal (Rs.)', x: LEFT + 77, w: 24, align: 'right' as const },
+          { key: 'int', label: 'Interest (Rs.)', x: LEFT + 101, w: 21, align: 'right' as const },
+          { key: 'amt', label: 'Due Amt (Rs.)', x: LEFT + 122, w: 23, align: 'right' as const },
+          { key: 'status', label: 'Paid Status', x: LEFT + 145, w: 20, align: 'left' as const },
+          { key: 'bal', label: 'Balance (Rs.)', x: LEFT + 165, w: 21, align: 'right' as const },
+        ]
+      : [
+          { key: 'inst', label: 'Inst #', x: LEFT, w: 12, align: 'center' as const },
+          { key: 'due', label: 'Due Date', x: LEFT + 12, w: 27, align: 'left' as const },
+          { key: 'dep', label: 'Deposit Date', x: LEFT + 39, w: 27, align: 'left' as const },
+          { key: 'prin', label: 'Principal (Rs.)', x: LEFT + 66, w: 25, align: 'right' as const },
+          { key: 'int', label: 'Interest (Rs.)', x: LEFT + 91, w: 22, align: 'right' as const },
+          { key: 'amt', label: 'Due Amt (Rs.)', x: LEFT + 113, w: 24, align: 'right' as const },
+          { key: 'status', label: 'Paid Status', x: LEFT + 137, w: 27, align: 'left' as const },
+          { key: 'bal', label: 'Balance (Rs.)', x: LEFT + 164, w: 22, align: 'right' as const },
+        ];
+    const instColByKey = new Map(instCols.map((c) => [c.key, c]));
 
     for (const sch of customer.schedules) {
       const totals = getScheduleTotals(sch, chequeById);
@@ -550,6 +564,16 @@ export function generateCustomerStatementPdf(
 
       drawInstTableHeader();
 
+      const instC = instColByKey.get('inst')!;
+      const dueC = instColByKey.get('due')!;
+      const depC = instColByKey.get('dep')!;
+      const chqNoC = instColByKey.get('chqno');
+      const prinC = instColByKey.get('prin')!;
+      const intC = instColByKey.get('int')!;
+      const amtC = instColByKey.get('amt')!;
+      const statusC = instColByKey.get('status')!;
+      const balC = instColByKey.get('bal')!;
+
       rowsWithBalance.forEach(({ item, runningBalance }, idx) => {
         const paidInfo = resolveInstallmentPaidInfo(item, chequeById);
         const rowH = 6.8;
@@ -570,32 +594,34 @@ export function generateCustomerStatementPdf(
         pdf.setFont('courier', 'normal');
         pdf.setFontSize(6.8);
         pdf.setTextColor(71, 85, 105);
-        pdf.text(String(item.dueNumber ?? idx + 1), LEFT + 6, y + 4.5, {
+        pdf.text(String(item.dueNumber ?? idx + 1), instC.x + instC.w / 2, y + 4.5, {
           align: 'center',
         });
 
-        pdf.text(formatIndianDate(item.originalDate), LEFT + 13.2, y + 4.5);
+        pdf.text(formatIndianDate(item.originalDate), dueC.x + 1.2, y + 4.5);
         pdf.setTextColor(15, 23, 42);
-        pdf.text(formatIndianDate(item.effectiveDate), LEFT + 35.2, y + 4.5);
+        pdf.text(formatIndianDate(item.effectiveDate), depC.x + 1.2, y + 4.5);
 
-        pdf.setFont('courier', 'bold');
-        pdf.text(fitText(pdf, item.chequeNumber || '-', 19), LEFT + 57.2, y + 4.5);
+        if (chqNoC) {
+          pdf.setFont('courier', 'bold');
+          pdf.text(fitText(pdf, item.chequeNumber || '-', chqNoC.w - 2.2), chqNoC.x + 1.2, y + 4.5);
+        }
 
         pdf.setFont('courier', 'normal');
         pdf.text(
           formatINR(item.principalAmount ?? item.amount, false),
-          LEFT + 99.5,
+          prinC.x + prinC.w - 1.5,
           y + 4.5,
           { align: 'right' }
         );
         pdf.text(
           formatINR(item.interestAmount ?? 0, false),
-          LEFT + 120.5,
+          intC.x + intC.w - 1.5,
           y + 4.5,
           { align: 'right' }
         );
         pdf.setFont('courier', 'bold');
-        pdf.text(formatINR(item.amount, false), LEFT + 143.5, y + 4.5, {
+        pdf.text(formatINR(item.amount, false), amtC.x + amtC.w - 1.5, y + 4.5, {
           align: 'right',
         });
 
@@ -618,7 +644,7 @@ export function generateCustomerStatementPdf(
           : paidInfo.effectiveStatus === 'In Clearing'
           ? 'CLEARING'
           : 'UNPAID';
-        pdf.text(statusShort, LEFT + 146.5, y + 4.5);
+        pdf.text(statusShort, statusC.x + 1.5, y + 4.5);
 
         // Balance
         pdf.setFont('courier', 'normal');
@@ -626,7 +652,7 @@ export function generateCustomerStatementPdf(
         pdf.setTextColor(15, 23, 42);
         pdf.text(
           formatINR(item.balance ?? runningBalance, false),
-          LEFT + 184.5,
+          balC.x + balC.w - 1.5,
           y + 4.5,
           { align: 'right' }
         );
@@ -657,14 +683,23 @@ export function generateCustomerStatementPdf(
   // 4. CLEARING CHEQUE & RECOVERY LEDGER (for standalone/all logged cheques of this customer)
   if (customer.cheques.length > 0) {
     drawSectionHeading('4. Cheque Clearing & Recovery Ledger');
-    const chqCols = [
-      { label: 'Chq Date', x: LEFT, w: 22, align: 'left' as const },
-      { label: 'Cheque #', x: LEFT + 22, w: 21, align: 'left' as const },
-      { label: 'Batch Ref', x: LEFT + 43, w: 32, align: 'left' as const },
-      { label: 'Drawee Bank', x: LEFT + 75, w: 40, align: 'left' as const },
-      { label: 'Amount (Rs.)', x: LEFT + 115, w: 26, align: 'right' as const },
-      { label: 'Status / Remarks', x: LEFT + 141, w: 45, align: 'left' as const },
-    ];
+    const chqCols = includeChequeNumber
+      ? [
+          { key: 'date', label: 'Chq Date', x: LEFT, w: 22, align: 'left' as const },
+          { key: 'chqno', label: 'Cheque #', x: LEFT + 22, w: 21, align: 'left' as const },
+          { key: 'batch', label: 'Batch Ref', x: LEFT + 43, w: 32, align: 'left' as const },
+          { key: 'bank', label: 'Drawee Bank', x: LEFT + 75, w: 40, align: 'left' as const },
+          { key: 'amount', label: 'Amount (Rs.)', x: LEFT + 115, w: 26, align: 'right' as const },
+          { key: 'status', label: 'Status / Remarks', x: LEFT + 141, w: 45, align: 'left' as const },
+        ]
+      : [
+          { key: 'date', label: 'Chq Date', x: LEFT, w: 24, align: 'left' as const },
+          { key: 'batch', label: 'Batch Ref', x: LEFT + 24, w: 35, align: 'left' as const },
+          { key: 'bank', label: 'Drawee Bank', x: LEFT + 59, w: 49, align: 'left' as const },
+          { key: 'amount', label: 'Amount (Rs.)', x: LEFT + 108, w: 27, align: 'right' as const },
+          { key: 'status', label: 'Status / Remarks', x: LEFT + 135, w: 51, align: 'left' as const },
+        ];
+    const chqColByKey = new Map(chqCols.map((c) => [c.key, c]));
 
     const drawChqHeader = () => {
       const hh = 6.8;
@@ -688,6 +723,13 @@ export function generateCustomerStatementPdf(
     ensureSpace(15);
     drawChqHeader();
 
+    const dateC = chqColByKey.get('date')!;
+    const chqNoC = chqColByKey.get('chqno');
+    const batchC = chqColByKey.get('batch')!;
+    const bankC = chqColByKey.get('bank')!;
+    const amountC = chqColByKey.get('amount')!;
+    const statusC = chqColByKey.get('status')!;
+
     for (const chq of customer.cheques) {
       const batch = batchById.get(chq.batchId);
       const statusText = chq.bounceReason
@@ -707,15 +749,19 @@ export function generateCustomerStatementPdf(
       pdf.setFont('courier', 'normal');
       pdf.setFontSize(6.8);
       pdf.setTextColor(15, 23, 42);
-      pdf.text(formatIndianDate(chq.chequeDate), LEFT + 1.5, y + 4.7);
-      pdf.setFont('courier', 'bold');
-      pdf.text(fitText(pdf, `#${chq.chequeNumber}`, 19), LEFT + 23.5, y + 4.7);
+      pdf.text(formatIndianDate(chq.chequeDate), dateC.x + 1.5, y + 4.7);
+      if (chqNoC) {
+        pdf.setFont('courier', 'bold');
+        pdf.text(fitText(pdf, `#${chq.chequeNumber}`, chqNoC.w - 2.5), chqNoC.x + 1.5, y + 4.7);
+      }
       pdf.setFont('courier', 'normal');
-      pdf.text(fitText(pdf, batch?.batchRef || '-', 29), LEFT + 44.5, y + 4.7);
+      pdf.text(fitText(pdf, batch?.batchRef || '-', batchC.w - 3), batchC.x + 1.5, y + 4.7);
       pdf.setFont('helvetica', 'normal');
-      pdf.text(fitText(pdf, chq.draweeBank || '-', 37), LEFT + 76.5, y + 4.7);
+      pdf.text(fitText(pdf, chq.draweeBank || '-', bankC.w - 3), bankC.x + 1.5, y + 4.7);
       pdf.setFont('courier', 'bold');
-      pdf.text(formatINR(chq.amount, false), LEFT + 139.5, y + 4.7, { align: 'right' });
+      pdf.text(formatINR(chq.amount, false), amountC.x + amountC.w - 1.5, y + 4.7, {
+        align: 'right',
+      });
       pdf.setFont('helvetica', 'bold');
       pdf.setFontSize(6.5);
       if (chq.status === 'Cleared' || chq.status === 'Settled / Recovered') {
@@ -725,7 +771,7 @@ export function generateCustomerStatementPdf(
       } else {
         pdf.setTextColor(51, 65, 85);
       }
-      pdf.text(fitText(pdf, statusText, 42), LEFT + 142.5, y + 4.7);
+      pdf.text(fitText(pdf, statusText, statusC.w - 3), statusC.x + 1.5, y + 4.7);
 
       y += rowH;
     }
@@ -758,7 +804,8 @@ export function generateCustomerStatementPdf(
     .replace(/[^a-zA-Z0-9]+/g, '_')
     .replace(/^_+|_+$/g, '')
     .slice(0, 40);
-  const filename = `Customer_Statement_${cleanCustomerName || 'Account'}_${todayIso}.pdf`;
+  const chqSuffix = includeChequeNumber ? '' : '_WithoutChqNo';
+  const filename = `Customer_Statement_${cleanCustomerName || 'Account'}_${todayIso}${chqSuffix}.pdf`;
   const blob = pdf.output('blob');
   const blobUrl = URL.createObjectURL(blob);
   pdf.save(filename);

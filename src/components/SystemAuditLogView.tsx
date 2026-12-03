@@ -503,7 +503,8 @@ export function SystemAuditLogView({
                                 entry.actionType === 'RETURN_ACK_GENERATED'
                               ? 'text-[#DC2626]'
                               : entry.actionType === 'BATCH_LOCKED' ||
-                                entry.actionType === 'RECOVERY_UPDATED'
+                                entry.actionType === 'RECOVERY_UPDATED' ||
+                                entry.actionType === 'EOD_REPORT_CLOSED'
                               ? 'text-[#16A34A]'
                               : 'text-[#102A43]'
                           }`}

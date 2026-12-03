@@ -24,6 +24,7 @@ import {
   SystemAuditLogEntry,
 } from '../types/treasury';
 import { ChequeActivityDrawer } from './ActivityTimeline';
+import { DailyReturnEodReport } from './DailyReturnEodReport';
 import {
   RecoveryActionModal,
   RecoveryActionSubmission,
@@ -47,6 +48,7 @@ import {
   getGraceRemainingMs,
   isReturnedChequeOverdue,
 } from '../utils/returnedChequeAlerts';
+import { IncludeChequeNumberToggle } from './IncludeChequeNumberToggle';
 
 export interface ChequeRecoveryPatch {
   bankCollectionStatus?: BankCollectionStatus;
@@ -83,6 +85,13 @@ interface ReturnAnalyticsViewProps {
     submission: RecoveryActionSubmission
   ) => void;
   onNavigateReturnAck: () => void;
+  onLogPdfExport?: (details: {
+    documentType: string;
+    exportChannel: 'PDF_DOWNLOADED' | 'PRINTED';
+    includeChequeNumber: boolean;
+    filename?: string;
+    itemCount?: number;
+  }) => void;
 }
 
 interface EnrichedReturnedRow {
@@ -142,11 +151,14 @@ export function ReturnAnalyticsView({
   onUpdateChequeRecovery,
   onExecuteRecoveryAction,
   onNavigateReturnAck,
+  onLogPdfExport,
 }: ReturnAnalyticsViewProps) {
-  const [activeTab, setActiveTab] = useState<'analytics' | 'checklist'>(
-    'analytics'
-  );
+  const [activeTab, setActiveTab] = useState<
+    'analytics' | 'checklist' | 'eod-report'
+  >('analytics');
   const [companyScope, setCompanyScope] = useState<'active' | 'all'>('active');
+  const [includeChequeNumberChecklist, setIncludeChequeNumberChecklist] =
+    useState(true);
   const [historyDrawerCheque, setHistoryDrawerCheque] =
     useState<ChequeEntry | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -218,6 +230,7 @@ export function ReturnAnalyticsView({
         if (
           chq.status !== 'Returned / Bounced' &&
           chq.status !== 'Settled / Recovered' &&
+          chq.status !== 'RECEIVED_VIA_NETBANKING' &&
           chq.status !== 'Re-Deposited' &&
           !chq.bouncedDate
         ) {
@@ -574,8 +587,28 @@ export function ReturnAnalyticsView({
       companyLabel,
       groups: checklistGroups,
       generatedDate: new Date().toISOString().slice(0, 10),
+      includeChequeNumber: includeChequeNumberChecklist,
     });
     setPdfNotice(result);
+    onLogPdfExport?.({
+      documentType: 'Bank Collection Checklist PDF',
+      exportChannel: 'PDF_DOWNLOADED',
+      includeChequeNumber: includeChequeNumberChecklist,
+      filename: result.filename,
+      itemCount: checklistTotals.count,
+    });
+  };
+
+  const handlePrintChecklist = () => {
+    window.print();
+    if (checklistGroups.length > 0) {
+      onLogPdfExport?.({
+        documentType: 'Bank Collection Checklist Print',
+        exportChannel: 'PRINTED',
+        includeChequeNumber: includeChequeNumberChecklist,
+        itemCount: checklistTotals.count,
+      });
+    }
   };
 
   const handleQuickToggleCollection = (row: EnrichedReturnedRow) => {
@@ -631,6 +664,18 @@ export function ReturnAnalyticsView({
                   {checklistTotals.overdueCount} Overdue
                 </span>
               )}
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('eod-report')}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
+                activeTab === 'eod-report'
+                  ? 'bg-white text-[#102A43] font-semibold shadow-xs'
+                  : 'text-[#627D98] hover:text-[#102A43]'
+              }`}
+            >
+              <Landmark className={`w-3.5 h-3.5 ${activeTab === 'eod-report' ? 'text-[#176B87]' : ''}`} aria-hidden="true" />
+              <span>Daily Return &amp; EOD Report</span>
             </button>
           </div>
 
@@ -1186,6 +1231,21 @@ export function ReturnAnalyticsView({
                           <div className="text-[11px] text-[#627D98] font-mono-num">
                             {row.batchRef}
                             {companyScope === 'all' && ` · ${row.companyName}`}
+                            {(row.cheque.presentationCount || 1) > 1 &&
+                              ` · Pres #${row.cheque.presentationCount}`}
+                          </div>
+                          <div className="flex flex-wrap gap-1 mt-0.5">
+                            {row.cheque.installmentNumber === 1 && (
+                              <span className="inline-block px-1.5 py-0.5 rounded bg-[#DC2626]/10 border border-[#DC2626]/30 text-[9px] font-bold text-[#DC2626]">
+                                1ST DUE BOUNCED
+                              </span>
+                            )}
+                            {row.cheque.status === 'Returned / Bounced' &&
+                              row.cheque.maxPresentationsReached && (
+                                <span className="inline-block px-1.5 py-0.5 rounded bg-[#102A43] text-white text-[9px] font-bold">
+                                  DEPOSIT LOCKED
+                                </span>
+                              )}
                           </div>
                         </td>
 
@@ -1322,6 +1382,53 @@ export function ReturnAnalyticsView({
             </div>
           </section>
         </>
+      ) : activeTab === 'eod-report' ? (
+        <DailyReturnEodReport
+          companies={companies}
+          activeCompany={activeCompany}
+          companyScope={companyScope}
+          onOpenRecoveryModal={(companyId, cheque) => {
+            const comp =
+              companies.find((c) => c.id === companyId) || activeCompany;
+            const bankMap = new Map(comp.bankAccounts.map((b) => [b.id, b]));
+            const batchMap = new Map(comp.batches.map((b) => [b.id, b]));
+            const bank =
+              bankMap.get(cheque.companyBankAccountId) || comp.bankAccounts[0];
+            const batch = batchMap.get(cheque.batchId);
+            const recovered = Math.min(
+              cheque.amount,
+              Math.max(0, cheque.recoveredAmount ?? 0)
+            );
+            setRecoveryModalTarget({
+              companyId: comp.id,
+              companyName: comp.profile.companyName,
+              companyPan: comp.profile.pan,
+              batchRef: batch?.batchRef || '—',
+              depositBank: bank?.bankName || 'Deposit Bank',
+              depositBranch: bank?.branchName || 'Main Branch',
+              depositIfsc: bank?.ifscCode || '—',
+              depositAccount: bank?.accountNumber || '—',
+              cheque,
+              recoveredAmount: recovered,
+              unrecoveredAmount: Math.max(0, cheque.amount - recovered),
+              collectionStatus:
+                cheque.bankCollectionStatus || 'Pending Collection',
+              recoveryStatus:
+                cheque.recoveryStatus ||
+                (recovered >= cheque.amount && cheque.amount > 0
+                  ? 'Recovered / Settled'
+                  : recovered > 0
+                  ? 'Partially Recovered'
+                  : 'Unrecovered'),
+            });
+          }}
+          onQuickCollectMemo={(companyId, cheque) => {
+            onUpdateChequeRecovery(companyId, cheque.id, {
+              bankCollectionStatus: 'Collected from Bank',
+              collectedFromBankDate: new Date().toISOString().slice(0, 10),
+            });
+          }}
+        />
       ) : (
         /* TAB 2: Bank-Wise Collection Checklist (For Field Staff) */
         <>
@@ -1336,7 +1443,12 @@ export function ReturnAnalyticsView({
                 </p>
               </div>
 
-              <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <div className="flex flex-wrap items-center gap-3 shrink-0">
+                <IncludeChequeNumberToggle
+                  value={includeChequeNumberChecklist}
+                  onChange={setIncludeChequeNumberChecklist}
+                  compact
+                />
                 <button
                   type="button"
                   onClick={handleDownloadChecklistPdf}
@@ -1348,7 +1460,7 @@ export function ReturnAnalyticsView({
                 </button>
                 <button
                   type="button"
-                  onClick={() => window.print()}
+                  onClick={handlePrintChecklist}
                   disabled={checklistGroups.length === 0}
                   className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-[#243B53] bg-white border border-[#D9E2EC] rounded-md hover:bg-[#F4F7FA] disabled:opacity-50 transition-colors whitespace-nowrap"
                 >
@@ -1475,7 +1587,9 @@ export function ReturnAnalyticsView({
                         <tr className="border-b border-[#D9E2EC] bg-[#F4F7FA] text-[11px] font-semibold text-[#627D98]">
                           <th className="py-2 pl-4 pr-2 w-10 text-center">Pick</th>
                           <th className="py-2 px-2 w-10 text-center">S.No</th>
-                          <th className="py-2 px-3">Cheque No.</th>
+                          {includeChequeNumberChecklist && (
+                            <th className="py-2 px-3">Cheque No.</th>
+                          )}
                           <th className="py-2 px-3">Cheque Date</th>
                           <th className="py-2 px-3">Customer / Party Name</th>
                           <th className="py-2 px-3">Return Reason</th>
@@ -1516,17 +1630,19 @@ export function ReturnAnalyticsView({
                               <td className="py-2.5 px-2 text-center font-mono-num text-[#627D98]">
                                 {idx + 1}
                               </td>
-                              <td className="py-2.5 px-3 whitespace-nowrap">
-                                <div className="font-mono-num font-bold text-[#176B87]">
-                                  #{item.cheque.chequeNumber}
-                                </div>
-                                {isOverdue && (
-                                  <span className="no-print mt-1 overdue-blink-badge inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#DC2626] text-white text-[10px] font-bold">
-                                    <AlertTriangle className="w-2.5 h-2.5" aria-hidden="true" />
-                                    <span>12+ Hrs Overdue</span>
-                                  </span>
-                                )}
-                              </td>
+                              {includeChequeNumberChecklist && (
+                                <td className="py-2.5 px-3 whitespace-nowrap">
+                                  <div className="font-mono-num font-bold text-[#176B87]">
+                                    #{item.cheque.chequeNumber}
+                                  </div>
+                                  {isOverdue && (
+                                    <span className="no-print mt-1 overdue-blink-badge inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#DC2626] text-white text-[10px] font-bold">
+                                      <AlertTriangle className="w-2.5 h-2.5" aria-hidden="true" />
+                                      <span>12+ Hrs Overdue</span>
+                                    </span>
+                                  )}
+                                </td>
+                              )}
                               <td className="py-2.5 px-3 font-mono-num text-[#243B53] whitespace-nowrap">
                                 {formatIndianDate(item.cheque.chequeDate)}
                               </td>
@@ -1614,6 +1730,9 @@ export function ReturnAnalyticsView({
               batches={targetComp.batches}
               bankAccounts={targetComp.bankAccounts}
               activeBatchId={targetComp.activeBatchId}
+              maxPresentationsAllowed={targetComp.profile.maxPresentationsAllowed ?? 2}
+              existingCheques={targetComp.cheques}
+              existingDayBookEntries={targetComp.dayBookEntries || []}
               onClose={() => setRecoveryModalTarget(null)}
               onSubmit={(submission) => {
                 if (onExecuteRecoveryAction) {

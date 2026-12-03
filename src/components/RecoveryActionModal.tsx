@@ -1,9 +1,11 @@
 import React, { useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   Banknote,
   Building2,
   CheckCircle2,
   FileSpreadsheet,
+  Lock,
   RefreshCw,
   Wallet,
   X,
@@ -13,7 +15,10 @@ import {
   ChequeEntry,
   ClearingBatch,
   CompanyBankAccount,
+  DayBookEntry,
+  RecoveryPaymentMode,
 } from '../types/treasury';
+import { daysDiffIso } from '../utils/bankHolidays';
 import { formatIndianDate, formatINR } from '../utils/indianCurrency';
 
 export type RecoveryChoice =
@@ -25,6 +30,8 @@ export type RecoveryChoice =
 export type RecoveryActionSubmission =
   | {
       choice: 'NEFT_RTGS_UPI' | 'CASH';
+      paymentMode?: RecoveryPaymentMode;
+      receivingBankAccountId?: string;
       refNumber: string;
       paymentDate: string;
       receivedAmount: number;
@@ -60,15 +67,25 @@ interface RecoveryActionModalProps {
   batches: ClearingBatch[];
   bankAccounts: CompanyBankAccount[];
   activeBatchId: string;
+  maxPresentationsAllowed?: number;
+  existingCheques?: ChequeEntry[];
+  existingDayBookEntries?: DayBookEntry[];
   onClose: () => void;
   onSubmit: (submission: RecoveryActionSubmission) => void;
 }
+
+const DIGITAL_MODES: RecoveryPaymentMode[] = ['NEFT', 'IMPS', 'RTGS', 'UPI'];
+const FATAL_BOUNCE_PATTERN =
+  /account\s*closed|payment\s*stopped|stop\s*payment|signature|deceased|insolvent|frozen/i;
 
 export function RecoveryActionModal({
   cheque,
   batches,
   bankAccounts,
   activeBatchId,
+  maxPresentationsAllowed = 2,
+  existingCheques = [],
+  existingDayBookEntries = [],
   onClose,
   onSubmit,
 }: RecoveryActionModalProps) {
@@ -92,7 +109,14 @@ export function RecoveryActionModal({
   const [choice, setChoice] = useState<RecoveryChoice>('NEFT_RTGS_UPI');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  // NEFT / RTGS / UPI & Cash state
+  // Mark as Received (NEFT / IMPS / RTGS / UPI / Cash) state
+  const [paymentMode, setPaymentMode] = useState<RecoveryPaymentMode>('NEFT');
+  const [receivingBankId, setReceivingBankId] = useState<string>(
+    cheque.companyBankAccountId ||
+      bankAccounts.find((b) => b.isDefault)?.id ||
+      bankAccounts[0]?.id ||
+      'CASH'
+  );
   const [refNumber, setRefNumber] = useState('');
   const [paymentDate, setPaymentDate] = useState(today);
   const [receivedAmount, setReceivedAmount] = useState(
@@ -101,7 +125,7 @@ export function RecoveryActionModal({
   const [bounceChargesCollected, setBounceChargesCollected] = useState(
     cheque.penaltyAmount && alreadyCharges === 0
       ? String(cheque.penaltyAmount)
-      : ''
+      : '0'
   );
   const [bankCollectionStatus, setBankCollectionStatus] =
     useState<BankCollectionStatus>(
@@ -148,7 +172,7 @@ export function RecoveryActionModal({
 
   const parsedCharges = useMemo(() => {
     const val = parseFloat(bounceChargesCollected);
-    return Number.isFinite(val) && val > 0 ? val : 0;
+    return Number.isFinite(val) && val >= 0 ? val : 0;
   }, [bounceChargesCollected]);
 
   const previewNewPaidTotal =
@@ -157,18 +181,100 @@ export function RecoveryActionModal({
       : Math.min(cheque.amount, alreadyPaid + parsedReceived);
   const previewRemaining = Math.max(0, cheque.amount - previewNewPaidTotal);
 
-  const nextPresentationNo = (cheque.presentationCount || 1) + 1;
+  const currentPresCount = cheque.presentationCount || 1;
+  const nextPresentationNo = currentPresCount + 1;
+
+  const targetRedepositDate = useMemo(() => {
+    if (redepositBatchMode === 'existing' && redepositTargetBatchId) {
+      return (
+        unlockedBatches.find((b) => b.id === redepositTargetBatchId)
+          ?.depositDate || today
+      );
+    }
+    return newBatchDate || today;
+  }, [redepositBatchMode, redepositTargetBatchId, unlockedBatches, newBatchDate, today]);
+
+  const redepositLocks = useMemo(() => {
+    const reasons: string[] = [];
+    if (currentPresCount >= maxPresentationsAllowed) {
+      reasons.push(
+        `Max presentation limit reached (${currentPresCount} of ${maxPresentationsAllowed} bounces). Collect via Net Banking / Cash or replacement cheque.`
+      );
+    }
+    const ageDays = daysDiffIso(targetRedepositDate, cheque.chequeDate);
+    if (ageDays > 90) {
+      reasons.push(
+        `Instrument is ${ageDays} days old (> 90-day RBI validity limit from cheque date ${formatIndianDate(cheque.chequeDate)}).`
+      );
+    }
+    if (FATAL_BOUNCE_PATTERN.test(cheque.bounceReason || '')) {
+      reasons.push(
+        `Return reason "${cheque.bounceReason}" prohibits re-presentation.`
+      );
+    }
+    return reasons;
+  }, [
+    currentPresCount,
+    maxPresentationsAllowed,
+    targetRedepositDate,
+    cheque.chequeDate,
+    cheque.bounceReason,
+  ]);
+
+  const isRedepositLocked = redepositLocks.length > 0;
+
+  const isUtrDuplicate = useMemo(() => {
+    const clean = refNumber.trim().toUpperCase();
+    if (!clean || paymentMode === 'Cash') return false;
+    const inRecovery = existingCheques.some((ch) =>
+      (ch.recoveryPayments || []).some(
+        (p) =>
+          p.mode !== 'Cash' && p.refNumber?.trim().toUpperCase() === clean
+      )
+    );
+    const inDayBook = existingDayBookEntries.some(
+      (db) => db.refNo?.trim().toUpperCase() === clean
+    );
+    return inRecovery || inDayBook;
+  }, [refNumber, paymentMode, existingCheques, existingDayBookEntries]);
+
+  const handleSelectMode = (mode: RecoveryPaymentMode) => {
+    setPaymentMode(mode);
+    setChoice(mode === 'Cash' ? 'CASH' : 'NEFT_RTGS_UPI');
+    if (mode === 'Cash') {
+      setReceivingBankId('CASH');
+    } else if (receivingBankId === 'CASH') {
+      setReceivingBankId(
+        cheque.companyBankAccountId ||
+          bankAccounts.find((b) => b.isDefault)?.id ||
+          bankAccounts[0]?.id ||
+          ''
+      );
+    }
+    setErrorMsg(null);
+  };
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg(null);
 
     if (choice === 'NEFT_RTGS_UPI' || choice === 'CASH') {
-      if (!refNumber.trim()) {
+      const effectiveMode: RecoveryPaymentMode =
+        choice === 'CASH' ? 'Cash' : paymentMode === 'Cash' ? 'NEFT' : paymentMode;
+      const cleanRef = refNumber.trim();
+      if (effectiveMode !== 'Cash' && !cleanRef) {
         setErrorMsg(
-          choice === 'CASH'
-            ? 'Please enter the Cash Receipt Number.'
-            : 'Please enter the NEFT / RTGS / UPI Transaction Reference Number.'
+          'UTR / UPI Transaction Reference Number is mandatory for Net Banking / UPI settlement.'
+        );
+        return;
+      }
+      if (effectiveMode === 'Cash' && !cleanRef) {
+        setErrorMsg('Please enter the Cash Receipt Number.');
+        return;
+      }
+      if (isUtrDuplicate) {
+        setErrorMsg(
+          `Duplicate UTR / Reference "${cleanRef}": already recorded in Treasury Day Book or Recovery Ledger.`
         );
         return;
       }
@@ -177,12 +283,26 @@ export function RecoveryActionModal({
         return;
       }
       if (parsedReceived <= 0) {
-        setErrorMsg('Please enter a valid Received Amount greater than ₹0.');
+        setErrorMsg('Principal Received Amount must be greater than ₹0.');
         return;
       }
+      if (remainingBalance > 0 && parsedReceived > remainingBalance + 0.01) {
+        setErrorMsg(
+          `Principal amount (${formatINR(parsedReceived)}) cannot exceed remaining cheque balance (${formatINR(remainingBalance)}). Put extra charges in Penalty (₹).`
+        );
+        return;
+      }
+      if (effectiveMode !== 'Cash' && (!receivingBankId || receivingBankId === 'CASH')) {
+        setErrorMsg('Select the Receiving Company Bank Account.');
+        return;
+      }
+
       onSubmit({
-        choice,
-        refNumber: refNumber.trim(),
+        choice: effectiveMode === 'Cash' ? 'CASH' : 'NEFT_RTGS_UPI',
+        paymentMode: effectiveMode,
+        receivingBankAccountId:
+          effectiveMode === 'Cash' ? 'CASH' : receivingBankId,
+        refNumber: cleanRef,
         paymentDate,
         receivedAmount: parsedReceived,
         bounceChargesCollected: parsedCharges,
@@ -211,7 +331,9 @@ export function RecoveryActionModal({
         return;
       }
       if (replacementBatchMode === 'existing' && !replacementTargetBatchId) {
-        setErrorMsg('Select an unlocked deposit batch or choose Create New Batch.');
+        setErrorMsg(
+          'Select an unlocked deposit batch or choose Create New Batch.'
+        );
         return;
       }
       onSubmit({
@@ -237,8 +359,14 @@ export function RecoveryActionModal({
     }
 
     // RE_PRESENT
+    if (isRedepositLocked) {
+      setErrorMsg(redepositLocks[0]);
+      return;
+    }
     if (redepositBatchMode === 'existing' && !redepositTargetBatchId) {
-      setErrorMsg('Select an unlocked batch or choose Create New Deposit Batch.');
+      setErrorMsg(
+        'Select an unlocked batch or choose Create New Deposit Batch.'
+      );
       return;
     }
     onSubmit({
@@ -271,10 +399,10 @@ export function RecoveryActionModal({
                 id="recovery-action-modal-title"
                 className="text-base font-semibold text-[#102A43]"
               >
-                Record Recovery / Re-Deposit Action
+                Mark as Received / Recovery &amp; Re-Deposit
               </h3>
               <p className="text-xs text-[#627D98] font-mono-num">
-                Cheque #{cheque.chequeNumber} · {cheque.partyName}
+                Cheque #{cheque.chequeNumber} · {cheque.partyName} · Presentation #{currentPresCount}/{maxPresentationsAllowed}
               </p>
             </div>
           </div>
@@ -304,13 +432,13 @@ export function RecoveryActionModal({
               </div>
             </div>
             <div>
-              <div className="text-[#627D98]">Remaining Balance</div>
+              <div className="text-[#627D98]">Remaining Principal</div>
               <div className="font-mono-num font-bold text-[#DC2626] mt-0.5">
                 {formatINR(remainingBalance)}
               </div>
             </div>
             <div>
-              <div className="text-[#627D98]">Charges Collected</div>
+              <div className="text-[#627D98]">Penalty Collected</div>
               <div className="font-mono-num font-semibold text-[#102A43] mt-0.5">
                 {formatINR(alreadyCharges)}
               </div>
@@ -324,26 +452,29 @@ export function RecoveryActionModal({
               </span>
               {cheque.penaltyAmount ? (
                 <span className="font-mono-num">
-                  Bank Penalty: <strong className="text-[#102A43]">{formatINR(cheque.penaltyAmount)}</strong>
+                  Bank Return Penalty:{' '}
+                  <strong className="text-[#102A43]">
+                    {formatINR(cheque.penaltyAmount)}
+                  </strong>
                 </span>
               ) : null}
             </div>
           </div>
 
-          {/* Prior Installment History (if any partial payments exist) */}
+          {/* Prior Installment History */}
           {cheque.recoveryPayments && cheque.recoveryPayments.length > 0 && (
             <div className="border border-[#D9E2EC] rounded-md overflow-hidden">
               <div className="px-3.5 py-2 bg-[#F4F7FA] border-b border-[#D9E2EC] text-[11px] font-semibold text-[#102A43]">
-                Recorded Installments / Recovery Parts ({cheque.recoveryPayments.length})
+                Recorded Recovery Parts ({cheque.recoveryPayments.length})
               </div>
               <table className="w-full text-left text-[11px] border-collapse">
                 <thead>
                   <tr className="border-b border-[#D9E2EC] text-[#627D98]">
                     <th className="py-1.5 px-3">Date</th>
                     <th className="py-1.5 px-3">Mode</th>
-                    <th className="py-1.5 px-3">Ref / Receipt</th>
-                    <th className="py-1.5 px-3 text-right">Paid (₹)</th>
-                    <th className="py-1.5 px-3 text-right">Charges (₹)</th>
+                    <th className="py-1.5 px-3">UTR / Receipt</th>
+                    <th className="py-1.5 px-3 text-right">Principal (₹)</th>
+                    <th className="py-1.5 px-3 text-right">Penalty (₹)</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#D9E2EC] font-mono-num">
@@ -352,14 +483,20 @@ export function RecoveryActionModal({
                       <td className="py-1.5 px-3 text-[#243B53]">
                         {formatIndianDate(p.paymentDate)}
                       </td>
-                      <td className="py-1.5 px-3 font-sans text-[#243B53]">{p.mode}</td>
-                      <td className="py-1.5 px-3 text-[#243B53]">{p.refNumber}</td>
+                      <td className="py-1.5 px-3 font-sans text-[#243B53]">
+                        {p.mode}
+                      </td>
+                      <td className="py-1.5 px-3 text-[#243B53]">
+                        {p.refNumber}
+                      </td>
                       <td className="py-1.5 px-3 text-right font-semibold text-[#16A34A]">
-                        {formatINR(p.amount)}
+                        {formatINR(p.principalAmount ?? p.amount)}
                       </td>
                       <td className="py-1.5 px-3 text-right text-[#627D98]">
-                        {p.bounceChargesCollected
-                          ? formatINR(p.bounceChargesCollected)
+                        {(p.penaltyAmount ?? p.bounceChargesCollected ?? 0) > 0
+                          ? formatINR(
+                              p.penaltyAmount ?? p.bounceChargesCollected ?? 0
+                            )
                           : '—'}
                       </td>
                     </tr>
@@ -369,60 +506,66 @@ export function RecoveryActionModal({
             </div>
           )}
 
-          {/* 4 Settlement / Action Choices */}
+          {/* Action Choices */}
           <div>
             <label className="block text-xs font-semibold text-[#102A43] mb-2">
-              Choose Recovery / Action Method
+              Choose Settlement / Re-Deposit Method
             </label>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
               <button
                 type="button"
-                onClick={() => {
-                  setChoice('NEFT_RTGS_UPI');
-                  setErrorMsg(null);
-                }}
+                onClick={() => handleSelectMode(paymentMode === 'Cash' ? 'NEFT' : paymentMode)}
                 className={`p-3 text-left rounded-md border transition-colors flex items-start gap-2.5 ${
                   choice === 'NEFT_RTGS_UPI'
                     ? 'border-[#102A43] bg-[#102A43] text-white'
                     : 'border-[#D9E2EC] bg-white text-[#243B53] hover:bg-[#F4F7FA]'
                 }`}
               >
-                <Building2 className={`w-4 h-4 shrink-0 mt-0.5 ${choice === 'NEFT_RTGS_UPI' ? 'text-[#14B8A6]' : 'text-[#176B87]'}`} aria-hidden="true" />
+                <Building2
+                  className={`w-4 h-4 shrink-0 mt-0.5 ${
+                    choice === 'NEFT_RTGS_UPI' ? 'text-[#14B8A6]' : 'text-[#176B87]'
+                  }`}
+                  aria-hidden="true"
+                />
                 <div>
                   <div className="text-xs font-semibold">
-                    Settled via NEFT / RTGS / UPI
+                    Mark Received (NEFT / IMPS / UPI)
                   </div>
                   <div
                     className={`text-[11px] mt-0.5 ${
                       choice === 'NEFT_RTGS_UPI' ? 'text-white/75' : 'text-[#627D98]'
                     }`}
                   >
-                    UTR / Txn Ref, Payment Date &amp; Amount
+                    UTR Ref + Principal/Penalty → Day Book CR
                   </div>
                 </div>
               </button>
 
               <button
                 type="button"
-                onClick={() => {
-                  setChoice('CASH');
-                  setErrorMsg(null);
-                }}
+                onClick={() => handleSelectMode('Cash')}
                 className={`p-3 text-left rounded-md border transition-colors flex items-start gap-2.5 ${
                   choice === 'CASH'
                     ? 'border-[#102A43] bg-[#102A43] text-white'
                     : 'border-[#D9E2EC] bg-white text-[#243B53] hover:bg-[#F4F7FA]'
                 }`}
               >
-                <Banknote className={`w-4 h-4 shrink-0 mt-0.5 ${choice === 'CASH' ? 'text-[#14B8A6]' : 'text-[#176B87]'}`} aria-hidden="true" />
+                <Banknote
+                  className={`w-4 h-4 shrink-0 mt-0.5 ${
+                    choice === 'CASH' ? 'text-[#14B8A6]' : 'text-[#176B87]'
+                  }`}
+                  aria-hidden="true"
+                />
                 <div>
-                  <div className="text-xs font-semibold">Settled via Cash</div>
+                  <div className="text-xs font-semibold">
+                    Mark Received (Cash Receipt)
+                  </div>
                   <div
                     className={`text-[11px] mt-0.5 ${
                       choice === 'CASH' ? 'text-white/75' : 'text-[#627D98]'
                     }`}
                   >
-                    Receipt No., Payment Date &amp; Amount
+                    Cash Book Receipt + Principal/Penalty
                   </div>
                 </div>
               </button>
@@ -440,7 +583,11 @@ export function RecoveryActionModal({
                 }`}
               >
                 <FileSpreadsheet
-                  className={`w-4 h-4 shrink-0 mt-0.5 ${choice === 'REPLACEMENT_CHEQUE' ? 'text-[#14B8A6]' : 'text-[#176B87]'}`}
+                  className={`w-4 h-4 shrink-0 mt-0.5 ${
+                    choice === 'REPLACEMENT_CHEQUE'
+                      ? 'text-[#14B8A6]'
+                      : 'text-[#176B87]'
+                  }`}
                   aria-hidden="true"
                 />
                 <div>
@@ -467,23 +614,48 @@ export function RecoveryActionModal({
                 }}
                 className={`p-3 text-left rounded-md border transition-colors flex items-start gap-2.5 ${
                   choice === 'RE_PRESENT'
-                    ? 'border-[#102A43] bg-[#102A43] text-white'
+                    ? isRedepositLocked
+                      ? 'border-[#DC2626] bg-[#DC2626] text-white'
+                      : 'border-[#102A43] bg-[#102A43] text-white'
+                    : isRedepositLocked
+                    ? 'border-[#DC2626]/30 bg-[#DC2626]/5 text-[#DC2626] hover:bg-[#DC2626]/10'
                     : 'border-[#D9E2EC] bg-white text-[#243B53] hover:bg-[#F4F7FA]'
                 }`}
               >
-                <RefreshCw className={`w-4 h-4 shrink-0 mt-0.5 ${choice === 'RE_PRESENT' ? 'text-[#14B8A6]' : 'text-[#176B87]'}`} aria-hidden="true" />
+                {isRedepositLocked ? (
+                  <Lock className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+                ) : (
+                  <RefreshCw
+                    className={`w-4 h-4 shrink-0 mt-0.5 ${
+                      choice === 'RE_PRESENT' ? 'text-[#14B8A6]' : 'text-[#176B87]'
+                    }`}
+                    aria-hidden="true"
+                  />
+                )}
                 <div>
                   <div className="text-xs font-semibold">
-                    Re-Present Same Cheque
+                    {isRedepositLocked
+                      ? `Re-Present Locked (${currentPresCount}/${maxPresentationsAllowed})`
+                      : 'Re-Present Same Cheque'}
                   </div>
                   <div
                     className={`text-[11px] mt-0.5 ${
-                      choice === 'RE_PRESENT' ? 'text-white/75' : 'text-[#627D98]'
+                      choice === 'RE_PRESENT'
+                        ? 'text-white/80'
+                        : isRedepositLocked
+                        ? 'text-[#DC2626]/80'
+                        : 'text-[#627D98]'
                     }`}
                   >
-                    1-Click Move to Re-Deposit ({nextPresentationNo}
-                    {nextPresentationNo === 2 ? 'nd' : nextPresentationNo === 3 ? 'rd' : 'th'}{' '}
-                    Presentation)
+                    {isRedepositLocked
+                      ? 'Blocked — collect via NB/Cash or new cheque'
+                      : `Move to Re-Deposit (${nextPresentationNo}${
+                          nextPresentationNo === 2
+                            ? 'nd'
+                            : nextPresentationNo === 3
+                            ? 'rd'
+                            : 'th'
+                        } Presentation)`}
                   </div>
                 </div>
               </button>
@@ -499,30 +671,54 @@ export function RecoveryActionModal({
             </div>
           )}
 
-          {/* CHOICE 1 & 2: NEFT/RTGS/UPI or CASH */}
+          {/* CHOICE 1 & 2: Mark as Received via Net Banking / UPI / Cash */}
           {(choice === 'NEFT_RTGS_UPI' || choice === 'CASH') && (
             <div className="space-y-4 pt-1">
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
                   <label className="block text-xs font-medium text-[#243B53] mb-1">
-                    {choice === 'CASH'
-                      ? 'Receipt Number'
-                      : 'Transaction Reference Number (UTR / UPI)'}{' '}
+                    Payment Mode <span className="text-[#DC2626]">*</span>
+                  </label>
+                  <select
+                    value={choice === 'CASH' ? 'Cash' : paymentMode}
+                    onChange={(e) =>
+                      handleSelectMode(e.target.value as RecoveryPaymentMode)
+                    }
+                    className="w-full px-3 py-2 text-xs border border-[#D9E2EC] rounded-md bg-white text-[#102A43] focus:outline-none focus:ring-2 focus:ring-[#14B8A6]/30 focus:border-[#176B87]"
+                  >
+                    {DIGITAL_MODES.map((m) => (
+                      <option key={m} value={m}>
+                        {m}
+                      </option>
+                    ))}
+                    <option value="Cash">Cash</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-[#243B53] mb-1">
+                    {choice === 'CASH' ? 'Cash Book' : 'Receiving Bank Account'}{' '}
                     <span className="text-[#DC2626]">*</span>
                   </label>
-                  <input
-                    type="text"
-                    value={refNumber}
-                    onChange={(e) => setRefNumber(e.target.value)}
-                    placeholder={
-                      choice === 'CASH'
-                        ? 'e.g. RCPT/2026-27/0148'
-                        : 'e.g. HDFCR520261118004912'
-                    }
-                    className="w-full px-3 py-2 text-xs font-mono-num border border-[#D9E2EC] rounded-md bg-white text-[#102A43] placeholder:text-[#627D98] focus:outline-none focus:ring-2 focus:ring-[#14B8A6]/30 focus:border-[#176B87]"
-                    required
-                  />
+                  {choice === 'CASH' ? (
+                    <div className="px-3 py-2 text-xs font-semibold border border-[#D9E2EC] rounded-md bg-[#F4F7FA] text-[#102A43]">
+                      Cash Book (CASH)
+                    </div>
+                  ) : (
+                    <select
+                      value={receivingBankId}
+                      onChange={(e) => setReceivingBankId(e.target.value)}
+                      className="w-full px-3 py-2 text-xs border border-[#D9E2EC] rounded-md bg-white text-[#102A43] focus:outline-none focus:ring-2 focus:ring-[#14B8A6]/30 focus:border-[#176B87]"
+                    >
+                      {bankAccounts.map((acc) => (
+                        <option key={acc.id} value={acc.id}>
+                          {acc.bankName} ({acc.accountNumber.slice(-4)})
+                        </option>
+                      ))}
+                    </select>
+                  )}
                 </div>
+
                 <div>
                   <label className="block text-xs font-medium text-[#243B53] mb-1">
                     Payment Date <span className="text-[#DC2626]">*</span>
@@ -537,11 +733,44 @@ export function RecoveryActionModal({
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-[#243B53] mb-1">
+                    {choice === 'CASH'
+                      ? 'Receipt Number'
+                      : 'UTR / UPI Ref No.'}{' '}
+                    <span className="text-[#DC2626]">*</span>
+                  </label>
+                  <input
+                    type="text"
+                    value={refNumber}
+                    onChange={(e) => {
+                      setRefNumber(e.target.value);
+                      setErrorMsg(null);
+                    }}
+                    placeholder={
+                      choice === 'CASH'
+                        ? 'e.g. RCPT/2026-27/0148'
+                        : 'e.g. HDFCR520261118004912'
+                    }
+                    className={`w-full px-3 py-2 text-xs font-mono-num border rounded-md bg-white text-[#102A43] placeholder:text-[#627D98] focus:outline-none focus:ring-2 ${
+                      isUtrDuplicate
+                        ? 'border-[#DC2626] focus:ring-[#DC2626]/30'
+                        : 'border-[#D9E2EC] focus:ring-[#14B8A6]/30 focus:border-[#176B87]'
+                    }`}
+                    required
+                  />
+                  {isUtrDuplicate && (
+                    <div className="text-[10px] text-[#DC2626] mt-0.5">
+                      UTR already exists in Day Book / Recovery Ledger
+                    </div>
+                  )}
+                </div>
+
                 <div>
                   <div className="flex items-center justify-between mb-1">
                     <label className="text-xs font-medium text-[#243B53]">
-                      Received Amount (₹) <span className="text-[#DC2626]">*</span>
+                      Principal (₹) <span className="text-[#DC2626]">*</span>
                     </label>
                     {remainingBalance > 0 && (
                       <button
@@ -549,20 +778,23 @@ export function RecoveryActionModal({
                         onClick={() =>
                           setReceivedAmount(String(remainingBalance))
                         }
-                        className="text-[11px] font-medium text-[#176B87] hover:text-[#102A43] underline"
+                        className="text-[10px] font-medium text-[#176B87] hover:text-[#102A43] underline"
                       >
-                        Full Balance ({formatINR(remainingBalance)})
+                        Full ({formatINR(remainingBalance)})
                       </button>
                     )}
                   </div>
                   <input
                     type="number"
                     min="0.01"
-                    max={Math.max(cheque.amount, remainingBalance || cheque.amount)}
+                    max={Math.max(
+                      cheque.amount,
+                      remainingBalance || cheque.amount
+                    )}
                     step="0.01"
                     value={receivedAmount}
                     onChange={(e) => setReceivedAmount(e.target.value)}
-                    placeholder="Enter full or partial payment"
+                    placeholder="Principal amount"
                     className="w-full px-3 py-2 text-xs font-mono-num font-semibold border border-[#D9E2EC] rounded-md bg-white text-[#102A43] placeholder:text-[#627D98] focus:outline-none focus:ring-2 focus:ring-[#14B8A6]/30 focus:border-[#176B87]"
                     required
                   />
@@ -570,8 +802,8 @@ export function RecoveryActionModal({
 
                 <div>
                   <label className="block text-xs font-medium text-[#243B53] mb-1">
-                    Bounce Charges Collected (₹){' '}
-                    <span className="text-[#627D98] font-normal">(Optional)</span>
+                    Bounce Penalty (₹){' '}
+                    <span className="text-[#627D98] font-normal">(Separate CR)</span>
                   </label>
                   <input
                     type="number"
@@ -588,7 +820,7 @@ export function RecoveryActionModal({
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-medium text-[#243B53] mb-1">
-                    Physical Cheque Status
+                    Physical Bounced Cheque Leaf Status
                   </label>
                   <select
                     value={bankCollectionStatus}
@@ -609,41 +841,46 @@ export function RecoveryActionModal({
                 </div>
                 <div>
                   <label className="block text-xs font-medium text-[#243B53] mb-1">
-                    Remarks / Notes
+                    Remarks / Audit Notes
                   </label>
                   <input
                     type="text"
                     value={remarks}
                     onChange={(e) => setRemarks(e.target.value)}
-                    placeholder="e.g. Part 1 of 2 received"
+                    placeholder="e.g. Received via NEFT against bounced EMI"
                     className="w-full px-3 py-2 text-xs border border-[#D9E2EC] rounded-md bg-white text-[#102A43] placeholder:text-[#627D98] focus:outline-none focus:ring-2 focus:ring-[#14B8A6]/30 focus:border-[#176B87]"
                   />
                 </div>
               </div>
 
-              {/* Partial Payment Preview Bar */}
-              <div className="p-3 bg-[#16A34A]/10 border border-[#16A34A]/30 rounded-md text-xs flex flex-wrap items-center justify-between gap-2">
-                <span className="text-[#102A43]">
-                  After saving:{' '}
-                  <strong className="font-mono-num">
-                    Paid {formatINR(previewNewPaidTotal)}
-                  </strong>{' '}
-                  ·{' '}
-                  <strong className="font-mono-num">
-                    Remaining {formatINR(previewRemaining)}
-                  </strong>
-                  {parsedCharges > 0 && (
-                    <span>
-                      {' '}
-                      · + {formatINR(parsedCharges)} Bounce Charges
-                    </span>
-                  )}
-                </span>
-                <span className="font-semibold text-[#16A34A]">
-                  {previewRemaining === 0
-                    ? 'Full Settlement → Settled / Recovered'
-                    : 'Partial Payment Recorded → Settled / Recovered (Partial)'}
-                </span>
+              {/* Settlement + Auto Day Book Preview Bar */}
+              <div className="p-3 bg-[#16A34A]/10 border border-[#16A34A]/30 rounded-md text-xs space-y-1">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-[#102A43]">
+                    Total Paid:{' '}
+                    <strong className="font-mono-num">
+                      {formatINR(previewNewPaidTotal)}
+                    </strong>{' '}
+                    · Remaining:{' '}
+                    <strong className="font-mono-num">
+                      {formatINR(previewRemaining)}
+                    </strong>
+                    {parsedCharges > 0 && (
+                      <span>
+                        {' '}
+                        · + {formatINR(parsedCharges)} Penalty CR
+                      </span>
+                    )}
+                  </span>
+                  <span className="font-semibold text-[#16A34A]">
+                    {previewRemaining === 0
+                      ? 'Full Settlement → RECEIVED_VIA_NETBANKING'
+                      : 'Partial Recovery Recorded'}
+                  </span>
+                </div>
+                <div className="text-[11px] text-[#243B53]">
+                  Original bounce history ({cheque.bounceReason || 'Dishonour'}) is preserved for audit &amp; separate Principal / Penalty Receipt CR entries auto-post to Day Book.
+                </div>
               </div>
             </div>
           )}
@@ -744,7 +981,6 @@ export function RecoveryActionModal({
                 </div>
               </div>
 
-              {/* Optional Link to Deposit Batch */}
               <div className="p-3.5 bg-[#F4F7FA] border border-[#D9E2EC] rounded-md space-y-3">
                 <label className="block text-xs font-semibold text-[#102A43]">
                   Link Replacement Cheque to Deposit Batch
@@ -836,30 +1072,71 @@ export function RecoveryActionModal({
           {/* CHOICE 4: RE-PRESENT SAME CHEQUE */}
           {choice === 'RE_PRESENT' && (
             <div className="space-y-4 pt-1">
-              <div className="p-3.5 bg-[#176B87]/10 border border-[#176B87]/30 rounded-md text-xs text-[#102A43] space-y-1">
-                <div className="font-semibold">
-                  Move Cheque #{cheque.chequeNumber} to Re-Deposit (
-                  {nextPresentationNo}
-                  {nextPresentationNo === 2
-                    ? 'nd'
-                    : nextPresentationNo === 3
-                    ? 'rd'
-                    : 'th'}
-                  -Time Presentation)
+              {isRedepositLocked ? (
+                <div className="p-4 bg-[#DC2626]/10 border border-[#DC2626]/30 rounded-md text-xs text-[#DC2626] space-y-2">
+                  <div className="flex items-center gap-2 font-bold">
+                    <AlertTriangle className="w-4 h-4 shrink-0" />
+                    <span>Re-Deposit Locked — Alternative Settlement Required</span>
+                  </div>
+                  <ul className="list-disc pl-5 space-y-1 text-[11px]">
+                    {redepositLocks.map((r, i) => (
+                      <li key={i}>{r}</li>
+                    ))}
+                  </ul>
+                  <div className="pt-1">
+                    <button
+                      type="button"
+                      onClick={() => handleSelectMode('NEFT')}
+                      className="px-3 py-1.5 text-[11px] font-semibold bg-[#102A43] text-white rounded hover:bg-[#176B87]"
+                    >
+                      Switch to Mark Received (Net Banking / UPI)
+                    </button>
+                  </div>
                 </div>
-                <p className="text-[11px] text-[#243B53]">
-                  Clones this instrument into the selected deposit batch marked as{' '}
-                  <strong>{nextPresentationNo}nd Presentation</strong> and
-                  updates this returned record&apos;s status to{' '}
-                  <strong>Re-Deposited</strong>.
-                </p>
-              </div>
+              ) : (
+                <div className="p-3.5 bg-[#176B87]/10 border border-[#176B87]/30 rounded-md text-xs text-[#102A43] space-y-1">
+                  <div className="font-semibold">
+                    Move Cheque #{cheque.chequeNumber} to Re-Deposit (
+                    {nextPresentationNo}
+                    {nextPresentationNo === 2
+                      ? 'nd'
+                      : nextPresentationNo === 3
+                      ? 'rd'
+                      : 'th'}
+                    -Time Presentation)
+                  </div>
+                  <p className="text-[11px] text-[#243B53]">
+                    Clones this instrument into the selected deposit batch marked
+                    as{' '}
+                    <strong>
+                      {nextPresentationNo}
+                      {nextPresentationNo === 2
+                        ? 'nd'
+                        : nextPresentationNo === 3
+                        ? 'rd'
+                        : 'th'}{' '}
+                      Presentation
+                    </strong>{' '}
+                    and updates this returned record&apos;s status to{' '}
+                    <strong>Re-Deposited</strong>.
+                  </p>
+                </div>
+              )}
 
               <div className="p-3.5 bg-[#F4F7FA] border border-[#D9E2EC] rounded-md space-y-3">
                 <label className="block text-xs font-semibold text-[#102A43]">
-                  Target Deposit Batch for Re-Presentation
+                  Manual Re-Presentation — Pick Target Deposit Date / Draft Batch
                 </label>
                 <div className="flex flex-wrap gap-4 text-xs text-[#243B53]">
+                  <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                    <input
+                      type="radio"
+                      name="redepositBatchMode"
+                      checked={redepositBatchMode === 'new'}
+                      onChange={() => setRedepositBatchMode('new')}
+                    />
+                    <span>Pick Re-Deposit Date (Auto-Assign Draft Batch)</span>
+                  </label>
                   {unlockedBatches.length > 0 && (
                     <label className="inline-flex items-center gap-1.5 cursor-pointer">
                       <input
@@ -868,18 +1145,9 @@ export function RecoveryActionModal({
                         checked={redepositBatchMode === 'existing'}
                         onChange={() => setRedepositBatchMode('existing')}
                       />
-                      <span>Move to Existing Unlocked Batch</span>
+                      <span>Select Existing Unlocked Batch</span>
                     </label>
                   )}
-                  <label className="inline-flex items-center gap-1.5 cursor-pointer">
-                    <input
-                      type="radio"
-                      name="redepositBatchMode"
-                      checked={redepositBatchMode === 'new'}
-                      onChange={() => setRedepositBatchMode('new')}
-                    />
-                    <span>Create New Deposit Batch</span>
-                  </label>
                 </div>
 
                 {redepositBatchMode === 'existing' &&
@@ -904,7 +1172,7 @@ export function RecoveryActionModal({
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div>
                       <label className="block text-[11px] font-medium text-[#627D98] mb-1">
-                        New Batch Deposit Date
+                        Target Re-Deposit Date
                       </label>
                       <input
                         type="date"
@@ -961,10 +1229,17 @@ export function RecoveryActionModal({
             {choice === 'RE_PRESENT' ? (
               <button
                 type="submit"
-                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#176B87] rounded-md hover:bg-[#102A43] transition-colors"
+                disabled={isRedepositLocked}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#176B87] rounded-md hover:bg-[#102A43] disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
               >
-                <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
-                <span>Move to Re-Deposit</span>
+                {isRedepositLocked ? (
+                  <Lock className="w-3.5 h-3.5" aria-hidden="true" />
+                ) : (
+                  <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
+                )}
+                <span>
+                  {isRedepositLocked ? 'Re-Deposit Locked' : 'Move to Re-Deposit'}
+                </span>
               </button>
             ) : (
               <button
@@ -975,7 +1250,7 @@ export function RecoveryActionModal({
                 <span>
                   {choice === 'REPLACEMENT_CHEQUE'
                     ? 'Save Replacement & Mark Settled'
-                    : 'Save Recovery Details'}
+                    : 'Confirm Received & Post Day Book'}
                 </span>
               </button>
             )}

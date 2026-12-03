@@ -23,6 +23,7 @@ import {
   DayBookEntry,
   DayBookEntrySource,
   DayBookVoucherType,
+  ReconciledStatementRecord,
 } from '../types/treasury';
 import { formatIndianDate, formatINR } from '../utils/indianCurrency';
 import {
@@ -48,6 +49,7 @@ interface DayBookViewProps {
   batches: ClearingBatch[];
   customers: CustomerProfile[];
   dayBookEntries: DayBookEntry[];
+  reconciledStatements?: ReconciledStatementRecord[];
   onAddManualEntry: (submission: ManualDayBookSubmission) => void;
   onDeleteEntry: (entryId: string) => void;
   onUpdateBankAccount: (id: string, patch: Partial<CompanyBankAccount>) => void;
@@ -62,6 +64,10 @@ const SOURCE_LABELS: Record<DayBookEntrySource, string> = {
   RETURNED_CHEQUE: 'Return Reversal',
   RETURN_CHARGE: 'Return Charge',
   BANK_STATEMENT: 'Bank Statement',
+  BOUNCE_RECOVERY_NETBANKING: 'Bounce NB/UPI Receipt',
+  BOUNCE_RECOVERY_CASH: 'Bounce Cash Receipt',
+  BOUNCE_PENALTY_RECOVERY: 'Bounce Penalty Receipt',
+  PDC_HOLD_NETBANKING: 'PDC Hold NB Settlement',
   MANUAL: 'Manual Entry',
 };
 
@@ -105,6 +111,7 @@ export function DayBookView({
   batches,
   customers,
   dayBookEntries,
+  reconciledStatements = [],
   onAddManualEntry,
   onDeleteEntry,
   onUpdateBankAccount,
@@ -1400,6 +1407,7 @@ export function DayBookView({
           bankAccounts={bankAccounts}
           customers={customers}
           existingDayBookEntries={dayBookEntries}
+          existingStatements={reconciledStatements}
           defaultBankAccountId={
             selectedBankId !== 'ALL' && selectedBankId !== CASH_ACCOUNT_ID
               ? selectedBankId

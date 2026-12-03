@@ -119,8 +119,11 @@ function fitText(doc: jsPDF, text: string, maxWidth: number): string {
 export function generateBankDepositMemoPDF(
   profile: CorporateProfile,
   memoDocuments: MemoDocumentData[],
-  batchRefLabel: string
+  batchRefLabel: string,
+  options?: { includeChequeNumber?: boolean }
 ): { filename: string; blobUrl: string } {
+  const includeChequeNumber = options?.includeChequeNumber ?? true;
+
   const pdf = new jsPDF({
     orientation: 'portrait',
     unit: 'mm',
@@ -133,14 +136,24 @@ export function generateBankDepositMemoPDF(
   const WIDTH = RIGHT - LEFT; // 186mm
 
   // Column X boundaries (sum = 186mm)
-  const COLS = [
-    { key: 'sno', label: 'S.No', x: 12, w: 10, align: 'center' as const },
-    { key: 'date', label: 'Cheque Date', x: 22, w: 23, align: 'left' as const },
-    { key: 'chqno', label: 'Cheque No', x: 45, w: 19, align: 'left' as const },
-    { key: 'bank', label: 'Drawee Bank & Branch', x: 64, w: 52, align: 'left' as const },
-    { key: 'party', label: 'Party Name / Ref', x: 116, w: 51, align: 'left' as const },
-    { key: 'amount', label: 'Amount (Rs.)', x: 167, w: 31, align: 'right' as const },
-  ];
+  const COLS = includeChequeNumber
+    ? [
+        { key: 'sno', label: 'S.No', x: 12, w: 10, align: 'center' as const },
+        { key: 'date', label: 'Cheque Date', x: 22, w: 23, align: 'left' as const },
+        { key: 'chqno', label: 'Cheque No', x: 45, w: 19, align: 'left' as const },
+        { key: 'bank', label: 'Drawee Bank & Branch', x: 64, w: 52, align: 'left' as const },
+        { key: 'party', label: 'Party Name / Ref', x: 116, w: 51, align: 'left' as const },
+        { key: 'amount', label: 'Amount (Rs.)', x: 167, w: 31, align: 'right' as const },
+      ]
+    : [
+        { key: 'sno', label: 'S.No', x: 12, w: 10, align: 'center' as const },
+        { key: 'date', label: 'Cheque Date', x: 22, w: 23, align: 'left' as const },
+        { key: 'bank', label: 'Drawee Bank & Branch', x: 45, w: 61, align: 'left' as const },
+        { key: 'party', label: 'Party Name / Ref', x: 106, w: 61, align: 'left' as const },
+        { key: 'amount', label: 'Amount (Rs.)', x: 167, w: 31, align: 'right' as const },
+      ];
+
+  const colByKey = new Map(COLS.map((c) => [c.key, c]));
 
   let isVeryFirstPdfPage = true;
 
@@ -383,6 +396,12 @@ export function generateBankDepositMemoPDF(
 
       // Data Rows
       const rowH = 8.4;
+      const snoCol = colByKey.get('sno')!;
+      const dateCol = colByKey.get('date')!;
+      const chqNoCol = colByKey.get('chqno');
+      const bankCol = colByKey.get('bank')!;
+      const partyCol = colByKey.get('party')!;
+
       for (const { serialNo, cheque } of page.rows) {
         pdf.setDrawColor(203, 213, 225);
         pdf.setLineWidth(0.2);
@@ -397,36 +416,40 @@ export function generateBankDepositMemoPDF(
         pdf.setFont('courier', 'normal');
         pdf.setFontSize(7.5);
         pdf.setTextColor(71, 85, 105);
-        pdf.text(String(serialNo), 17, y + 5.2, { align: 'center' });
+        pdf.text(String(serialNo), snoCol.x + snoCol.w / 2, y + 5.2, { align: 'center' });
 
         // Cheque Date
         pdf.setTextColor(15, 23, 42);
-        pdf.text(formatIndianDate(cheque.chequeDate), 23.8, y + 5.2);
+        pdf.text(formatIndianDate(cheque.chequeDate), dateCol.x + 1.8, y + 5.2);
 
-        // Cheque No
-        pdf.setFont('courier', 'bold');
-        pdf.text(asciiSafe(cheque.chequeNumber), 46.8, y + 5.2);
+        // Cheque No (when enabled)
+        if (chqNoCol) {
+          pdf.setFont('courier', 'bold');
+          pdf.text(asciiSafe(cheque.chequeNumber), chqNoCol.x + 1.8, y + 5.2);
+        }
 
         // Drawee Bank & Branch (2 lines)
+        const bankMaxW = bankCol.w - 3.5;
         pdf.setFont('helvetica', 'bold');
         pdf.setFontSize(7.4);
         pdf.setTextColor(15, 23, 42);
-        pdf.text(fitText(pdf, cheque.draweeBank, 48.5), 65.8, y + 3.6);
+        pdf.text(fitText(pdf, cheque.draweeBank, bankMaxW), bankCol.x + 1.8, y + 3.6);
         pdf.setFont('helvetica', 'normal');
         pdf.setFontSize(6.6);
         pdf.setTextColor(100, 116, 139);
-        pdf.text(fitText(pdf, cheque.draweeBranch, 48.5), 65.8, y + 6.9);
+        pdf.text(fitText(pdf, cheque.draweeBranch, bankMaxW), bankCol.x + 1.8, y + 6.9);
 
         // Party Name / Ref (2 lines)
+        const partyMaxW = partyCol.w - 3.5;
         pdf.setFont('helvetica', 'bold');
         pdf.setFontSize(7.4);
         pdf.setTextColor(15, 23, 42);
-        pdf.text(fitText(pdf, cheque.partyName, 47.5), 117.8, y + 3.6);
+        pdf.text(fitText(pdf, cheque.partyName, partyMaxW), partyCol.x + 1.8, y + 3.6);
         if (cheque.invoiceRef) {
           pdf.setFont('courier', 'normal');
           pdf.setFontSize(6.5);
           pdf.setTextColor(100, 116, 139);
-          pdf.text(fitText(pdf, cheque.invoiceRef, 47.5), 117.8, y + 6.9);
+          pdf.text(fitText(pdf, cheque.invoiceRef, partyMaxW), partyCol.x + 1.8, y + 6.9);
         }
 
         // Amount
@@ -631,7 +654,8 @@ export function generateBankDepositMemoPDF(
   }
 
   const safeBatchRef = asciiSafe(batchRefLabel).replace(/[^A-Za-z0-9_-]/g, '-');
-  const filename = `ClearLedger_Deposit_Memo_${safeBatchRef}.pdf`;
+  const chqSuffix = includeChequeNumber ? '' : '_WithoutChqNo';
+  const filename = `ClearLedger_Deposit_Memo_${safeBatchRef}${chqSuffix}.pdf`;
   const blob = pdf.output('blob');
   const blobUrl = URL.createObjectURL(blob);
 

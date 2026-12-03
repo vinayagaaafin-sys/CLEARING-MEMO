@@ -14,7 +14,10 @@ export const AUDIT_ACTION_LABELS: Record<SystemAuditAction, string> = {
   BANK_STATEMENT_UPLOADED: 'Bank Statement Uploaded',
   RETURN_ACK_GENERATED: 'Return Acknowledgement Generated',
   RECOVERY_UPDATED: 'Recovery / Collection Updated',
+  BOUNCE_SETTLED_VIA_NETBANKING: 'Bounce Settled via Net Banking / Cash',
   CHEQUE_REDEPOSITED: 'Cheque Re-Deposited',
+  FIRST_DUE_BOUNCE_FLAGGED: '1st-Due Bounce Risk Auto-Flagged',
+  FIRST_DUE_FLAG_CLEARED: '1st-Due Bounce Risk Cleared',
   DOCUMENT_UPLOADED: 'Customer Document Uploaded',
   DOCUMENT_DELETED: 'Customer Document Deleted',
   DOCUMENT_SHARED: 'Document Shared via WhatsApp',
@@ -24,8 +27,14 @@ export const AUDIT_ACTION_LABELS: Record<SystemAuditAction, string> = {
   SCHEDULE_UPDATED: 'Cheque Schedule Updated',
   SCHEDULE_DELETED: 'Cheque Schedule Deleted',
   SCHEDULED_CHEQUES_SENT_TO_CLEARING: 'Scheduled Cheques Sent to Clearing',
+  PDC_DEFERRED: 'PDC Due Date Deferred',
+  PDC_HOLD_NETBANKING: 'PDC Held for Net Banking',
+  PDC_HOLD_RELEASED: 'PDC Hold Released to Clearing',
+  PDC_SETTLED_ON_HOLD: 'Held PDC Settled via UTR & Leaf Closed',
   BANK_HOLIDAY_UPDATED: 'Bank Holiday Calendar Updated',
   DAY_BOOK_POSTED: 'Day Book Entry Posted',
+  PDF_EXPORTED: 'PDF / Print Report Exported',
+  EOD_REPORT_CLOSED: 'EOD Report Closed & Locked',
 };
 
 export const ALL_AUDIT_ACTIONS: SystemAuditAction[] = [
@@ -41,7 +50,10 @@ export const ALL_AUDIT_ACTIONS: SystemAuditAction[] = [
   'BANK_STATEMENT_UPLOADED',
   'RETURN_ACK_GENERATED',
   'RECOVERY_UPDATED',
+  'BOUNCE_SETTLED_VIA_NETBANKING',
   'CHEQUE_REDEPOSITED',
+  'FIRST_DUE_BOUNCE_FLAGGED',
+  'FIRST_DUE_FLAG_CLEARED',
   'DOCUMENT_UPLOADED',
   'DOCUMENT_DELETED',
   'DOCUMENT_SHARED',
@@ -51,8 +63,14 @@ export const ALL_AUDIT_ACTIONS: SystemAuditAction[] = [
   'SCHEDULE_UPDATED',
   'SCHEDULE_DELETED',
   'SCHEDULED_CHEQUES_SENT_TO_CLEARING',
+  'PDC_DEFERRED',
+  'PDC_HOLD_NETBANKING',
+  'PDC_HOLD_RELEASED',
+  'PDC_SETTLED_ON_HOLD',
   'BANK_HOLIDAY_UPDATED',
   'DAY_BOOK_POSTED',
+  'PDF_EXPORTED',
+  'EOD_REPORT_CLOSED',
 ];
 
 export function formatAuditTimestamp(iso: string): string {

@@ -104,6 +104,14 @@ export function resolveInstallmentPaidInfo(
         paidDate: linked.clearedDate || item.effectiveDate,
       };
     }
+    if (linked.status === 'RECEIVED_VIA_NETBANKING') {
+      return {
+        isPaid: true,
+        effectiveStatus: 'RECEIVED_VIA_NETBANKING',
+        paidLabel: `Paid (${linked.recoveryMode || 'Net Banking'})`,
+        paidDate: linked.recoveryDate || item.effectiveDate,
+      };
+    }
     if (linked.status === 'Settled / Recovered') {
       return {
         isPaid: true,
@@ -138,6 +146,24 @@ export function resolveInstallmentPaidInfo(
       effectiveStatus: 'Cleared',
       paidLabel: 'Paid (Cleared)',
       paidDate: item.effectiveDate,
+    };
+  }
+  if (
+    item.status === 'RECEIVED_VIA_NETBANKING' ||
+    item.status === 'CANCELLED_LEAF_RETURNED'
+  ) {
+    return {
+      isPaid: true,
+      effectiveStatus: item.status,
+      paidLabel: `Paid (${item.settlementMode || 'Net Banking'})`,
+      paidDate: item.settlementDate || item.effectiveDate,
+    };
+  }
+  if (item.status === 'ON_HOLD_NETBANKING') {
+    return {
+      isPaid: false,
+      effectiveStatus: 'ON_HOLD_NETBANKING',
+      paidLabel: 'On Hold (Net Banking)',
     };
   }
   if (item.status === 'Returned / Bounced') {
@@ -261,6 +287,8 @@ export function buildCustomerDirectory(
     if (
       chq.status === 'Returned / Bounced' ||
       chq.status === 'Settled / Recovered' ||
+      chq.status === 'RECEIVED_VIA_NETBANKING' ||
+      Boolean(chq.hasBounceHistory) ||
       Boolean(chq.bouncedDate)
     ) {
       if (chq.status === 'Returned / Bounced') {
@@ -268,6 +296,12 @@ export function buildCustomerDirectory(
         item.returnedAmount += chq.amount;
       }
       item.recoveredAmount += chq.recoveredAmount ?? 0;
+      if (chq.installmentNumber === 1 && !item.profile.firstDueRiskClearedAt) {
+        item.profile.firstDueBounceFlagged = true;
+        item.profile.firstDueBounceChequeId =
+          item.profile.firstDueBounceChequeId || chq.id;
+        item.profile.riskTier = 'ELEVATED_FIRST_DUE_BOUNCE';
+      }
     }
     const chqDate = chq.updatedAt || chq.chequeDate;
     if (chqDate > item.latestActivityDate) {

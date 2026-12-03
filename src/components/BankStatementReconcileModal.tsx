@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   BookOpen,
   CheckCircle2,
+  Clock,
   Download,
   FileSpreadsheet,
   Landmark,
@@ -19,7 +20,9 @@ import {
   CustomerProfile,
   DayBookEntry,
   DayBookVoucherType,
+  ReconciledStatementRecord,
 } from '../types/treasury';
+import { daysDiffIso, toIsoDate } from '../utils/bankHolidays';
 import { formatIndianDate, formatINR } from '../utils/indianCurrency';
 import {
   downloadSampleBankStatementCSV,
@@ -61,6 +64,9 @@ export interface OtherTxConfirmItem {
 export interface ReconcileConfirmPayload {
   bankAccountId: string;
   fileName: string;
+  fileHash?: string;
+  statementStartDate?: string;
+  statementEndDate?: string;
   chequeUpdates: ReconcileConfirmItem[];
   otherTransactions: OtherTxConfirmItem[];
   statementOpeningBalance?: number;
@@ -70,7 +76,7 @@ export interface ReconcileConfirmPayload {
 }
 
 type VoucherChoice = DayBookVoucherType | 'Ignore';
-type ReconcileTab = 'cleared' | 'returned' | 'other';
+type ReconcileTab = 'cleared' | 'returned' | 'pending_in_bank' | 'other';
 
 interface OtherTxEditState {
   included: boolean;
@@ -86,6 +92,7 @@ interface BankStatementReconcileModalProps {
   bankAccounts: CompanyBankAccount[];
   customers?: CustomerProfile[];
   existingDayBookEntries?: DayBookEntry[];
+  existingStatements?: ReconciledStatementRecord[];
   defaultBankAccountId?: string;
   onQuickAddBankAccount?: (account: Omit<CompanyBankAccount, 'id'>) => string;
   onConfirmReconcile: (payload: ReconcileConfirmPayload) => void;
@@ -115,6 +122,7 @@ export function BankStatementReconcileModal({
   bankAccounts,
   customers = [],
   existingDayBookEntries = [],
+  existingStatements = [],
   defaultBankAccountId,
   onQuickAddBankAccount,
   onConfirmReconcile,
@@ -216,6 +224,23 @@ export function BankStatementReconcileModal({
     setIsParsing(true);
     try {
       const parsed = await parseAndReconcileBankStatement(file, cheques, batches);
+      if (parsed.fileHash) {
+        const dup = existingStatements.find(
+          (s) =>
+            s.fileHash === parsed.fileHash &&
+            (!selectedBankAccountId ||
+              s.companyBankAccountId === selectedBankAccountId)
+        );
+        if (dup) {
+          setResult(null);
+          setParseError(
+            `Duplicate statement upload blocked: Identical file bytes (SHA-256) were already reconciled on ${new Date(
+              dup.uploadedAt
+            ).toLocaleString('en-IN')} as "${dup.fileName}".`
+          );
+          return;
+        }
+      }
       setResult(parsed);
 
       const nextSelected: Record<string, boolean> = {};
@@ -389,6 +414,45 @@ export function BankStatementReconcileModal({
     );
   }, [result, otherDirectionFilter]);
 
+  const batchById = useMemo(
+    () => new Map(batches.map((b) => [b.id, b])),
+    [batches]
+  );
+
+  const pendingInBankCheques = useMemo(() => {
+    if (!result) return [];
+    const matchedIds = new Set<string>([
+      ...result.clearedMatches.map((m) => m.cheque.id),
+      ...result.returnedMatches.map((m) => m.cheque.id),
+    ]);
+    const cutoffIso = result.statementEndDate || toIsoDate(new Date());
+    return cheques
+      .filter((c) => {
+        if (c.status !== 'Submitted to Bank') return false;
+        if (matchedIds.has(c.id)) return false;
+        const batch = batchById.get(c.batchId);
+        const bankId =
+          c.companyBankAccountId || batch?.companyBankAccountId || '';
+        if (selectedBankAccountId && bankId && bankId !== selectedBankAccountId) {
+          return false;
+        }
+        const depositDate = batch?.depositDate || c.chequeDate;
+        return depositDate <= cutoffIso;
+      })
+      .map((c) => {
+        const batch = batchById.get(c.batchId);
+        const depositDate = batch?.depositDate || c.chequeDate;
+        const daysPending = Math.max(0, daysDiffIso(cutoffIso, depositDate));
+        return {
+          cheque: c,
+          batch,
+          depositDate,
+          daysPending,
+        };
+      })
+      .sort((a, b) => b.daysPending - a.daysPending);
+  }, [result, cheques, batchById, selectedBankAccountId]);
+
   const totalActionableCount =
     selectedClearedCandidates.length +
     selectedReturnedCandidates.length +
@@ -531,6 +595,9 @@ export function BankStatementReconcileModal({
     onConfirmReconcile({
       bankAccountId: selectedBankAccountId,
       fileName: result.fileName,
+      fileHash: result.fileHash,
+      statementStartDate: result.statementStartDate,
+      statementEndDate: result.statementEndDate,
       chequeUpdates: [...clearedPayload, ...returnedPayload],
       otherTransactions: otherPayload,
       statementOpeningBalance: result.statementOpeningBalance,
@@ -845,7 +912,7 @@ export function BankStatementReconcileModal({
           {result && (
             <>
               {/* Parse Summary Metrics & Closing Balance Strip */}
-              <div className="grid grid-cols-2 lg:grid-cols-5 gap-3 text-xs">
+              <div className="grid grid-cols-2 lg:grid-cols-6 gap-3 text-xs">
                 <div className="p-3 bg-[#F4F7FA] border border-[#D9E2EC] rounded-md">
                   <div className="text-[#627D98]">Statement Rows</div>
                   <div className="mt-1 text-base font-bold font-mono-num text-[#102A43]">
@@ -856,15 +923,21 @@ export function BankStatementReconcileModal({
                   </div>
                 </div>
                 <div className="p-3 bg-[#16A34A]/10 border border-[#16A34A]/30 rounded-md">
-                  <div className="text-[#16A34A] font-medium">Cleared Cheques</div>
+                  <div className="text-[#16A34A] font-medium">PASS (Cleared)</div>
                   <div className="mt-1 text-base font-bold font-mono-num text-[#16A34A]">
                     {result.clearedMatches.length}
                   </div>
                 </div>
                 <div className="p-3 bg-[#DC2626]/10 border border-[#DC2626]/30 rounded-md">
-                  <div className="text-[#DC2626] font-medium">Returned Cheques</div>
+                  <div className="text-[#DC2626] font-medium">RETURN (Bounced)</div>
                   <div className="mt-1 text-base font-bold font-mono-num text-[#DC2626]">
                     {result.returnedMatches.length}
+                  </div>
+                </div>
+                <div className="p-3 bg-[#F59E0B]/10 border border-[#F59E0B]/35 rounded-md">
+                  <div className="text-[#B45309] font-medium">Not Yet Cleared</div>
+                  <div className="mt-1 text-base font-bold font-mono-num text-[#B45309]">
+                    {pendingInBankCheques.length}
                   </div>
                 </div>
                 <div className="p-3 bg-[#2563EB]/10 border border-[#2563EB]/30 rounded-md">
@@ -933,7 +1006,7 @@ export function BankStatementReconcileModal({
                   </div>
                 )}
 
-              {/* 3-Tab Segmented Navigation */}
+              {/* Result Screen Tabs: 1. PASS / 2. RETURN / 3. NOT YET CLEARED + Other Txns */}
               <div
                 className="flex flex-wrap items-center gap-1.5 p-1 bg-[#F4F7FA] rounded-lg border border-[#D9E2EC]"
                 role="tablist"
@@ -944,13 +1017,13 @@ export function BankStatementReconcileModal({
                   role="tab"
                   aria-selected={activeTab === 'cleared'}
                   onClick={() => setActiveTab('cleared')}
-                  className={`flex-1 min-w-[170px] px-3.5 py-2 text-xs font-semibold rounded-md transition-colors whitespace-nowrap flex items-center justify-center gap-2 ${
+                  className={`flex-1 min-w-[155px] px-3 py-2 text-xs font-semibold rounded-md transition-colors whitespace-nowrap flex items-center justify-center gap-2 ${
                     activeTab === 'cleared'
                       ? 'bg-white text-[#102A43] shadow-sm'
                       : 'text-[#627D98] hover:text-[#102A43]'
                   }`}
                 >
-                  <span>1. Cleared Cheques</span>
+                  <span>1. PASS (Cleared)</span>
                   <span className="font-mono-num text-[11px] text-[#16A34A]">
                     ({selectedClearedCandidates.length}/{result.clearedMatches.length})
                   </span>
@@ -960,13 +1033,13 @@ export function BankStatementReconcileModal({
                   role="tab"
                   aria-selected={activeTab === 'returned'}
                   onClick={() => setActiveTab('returned')}
-                  className={`flex-1 min-w-[170px] px-3.5 py-2 text-xs font-semibold rounded-md transition-colors whitespace-nowrap flex items-center justify-center gap-2 ${
+                  className={`flex-1 min-w-[175px] px-3 py-2 text-xs font-semibold rounded-md transition-colors whitespace-nowrap flex items-center justify-center gap-2 ${
                     activeTab === 'returned'
                       ? 'bg-white text-[#102A43] shadow-sm'
                       : 'text-[#627D98] hover:text-[#102A43]'
                   }`}
                 >
-                  <span>2. Returned Cheques</span>
+                  <span>2. RETURN (Bounced + Charges)</span>
                   <span className="font-mono-num text-[11px] text-[#DC2626]">
                     ({selectedReturnedCandidates.length}/{result.returnedMatches.length})
                   </span>
@@ -974,16 +1047,33 @@ export function BankStatementReconcileModal({
                 <button
                   type="button"
                   role="tab"
+                  aria-selected={activeTab === 'pending_in_bank'}
+                  onClick={() => setActiveTab('pending_in_bank')}
+                  className={`flex-1 min-w-[195px] px-3 py-2 text-xs font-semibold rounded-md transition-colors whitespace-nowrap flex items-center justify-center gap-2 ${
+                    activeTab === 'pending_in_bank'
+                      ? 'bg-white text-[#102A43] shadow-sm'
+                      : 'text-[#627D98] hover:text-[#102A43]'
+                  }`}
+                >
+                  <Clock className="w-3.5 h-3.5 shrink-0 text-[#B45309]" aria-hidden="true" />
+                  <span>3. NOT YET CLEARED (Pending)</span>
+                  <span className="font-mono-num text-[11px] text-[#B45309]">
+                    ({pendingInBankCheques.length})
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
                   aria-selected={activeTab === 'other'}
                   onClick={() => setActiveTab('other')}
-                  className={`flex-1 min-w-[230px] px-3.5 py-2 text-xs font-semibold rounded-md transition-colors whitespace-nowrap flex items-center justify-center gap-2 ${
+                  className={`flex-1 min-w-[205px] px-3 py-2 text-xs font-semibold rounded-md transition-colors whitespace-nowrap flex items-center justify-center gap-2 ${
                     activeTab === 'other'
                       ? 'bg-white text-[#102A43] shadow-sm'
                       : 'text-[#627D98] hover:text-[#102A43]'
                   }`}
                 >
                   <BookOpen className="w-3.5 h-3.5 shrink-0 text-[#176B87]" aria-hidden="true" />
-                  <span>3. Other Bank Transactions → Day Book</span>
+                  <span>Other Bank Txns → Day Book</span>
                   <span className="font-mono-num text-[11px] text-[#176B87]">
                     ({selectedOtherTransactions.length}/{result.otherTransactions.length})
                   </span>
@@ -1778,6 +1868,104 @@ export function BankStatementReconcileModal({
                                 </tr>
                               );
                             })}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* TAB 3: NOT YET CLEARED (PENDING IN BANK) */}
+              {activeTab === 'pending_in_bank' && (
+                <div className="space-y-4">
+                  {pendingInBankCheques.length === 0 ? (
+                    <div className="p-8 border border-[#D9E2EC] rounded-md text-center space-y-1.5">
+                      <CheckCircle2 className="w-7 h-7 text-[#16A34A] mx-auto" />
+                      <p className="text-sm font-medium text-[#102A43]">
+                        All submitted cheques for this bank account are accounted for
+                      </p>
+                      <p className="text-xs text-[#627D98]">
+                        No cheques in &ldquo;Submitted to Bank&rdquo; status are still pending clearing up to{' '}
+                        <span className="font-mono-num">
+                          {formatIndianDate(result.statementEndDate || toIsoDate(new Date()))}
+                        </span>
+                        .
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="border border-[#F59E0B]/40 rounded-md overflow-hidden">
+                      <div className="px-4 py-2.5 bg-[#F59E0B]/10 border-b border-[#F59E0B]/35 flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <div className="flex items-center gap-2">
+                          <span className="font-semibold text-[#B45309]">
+                            Not Yet Cleared — Pending in Bank ({pendingInBankCheques.length} cheques ·{' '}
+                            <span className="font-mono-num">
+                              {formatINR(
+                                pendingInBankCheques.reduce(
+                                  (s, p) => s + p.cheque.amount,
+                                  0
+                                )
+                              )}
+                            </span>
+                            )
+                          </span>
+                        </div>
+                        <span className="text-[11px] text-[#243B53]">
+                          Deposited on or before{' '}
+                          {formatIndianDate(result.statementEndDate || toIsoDate(new Date()))}{' '}
+                          but absent from this statement (Remains &ldquo;Submitted to Bank&rdquo;)
+                        </span>
+                      </div>
+
+                      <div className="overflow-x-auto">
+                        <table className="w-full text-left border-collapse text-xs">
+                          <thead>
+                            <tr className="border-b border-[#D9E2EC] bg-[#F4F7FA] text-[11px] font-semibold text-[#627D98]">
+                              <th className="py-2.5 px-3">Deposit Date</th>
+                              <th className="py-2.5 px-3">Batch Ref</th>
+                              <th className="py-2.5 px-3">Cheque #</th>
+                              <th className="py-2.5 px-3">Party / Customer</th>
+                              <th className="py-2.5 px-3">Drawee Bank</th>
+                              <th className="py-2.5 px-3 text-right">Amount (₹)</th>
+                              <th className="py-2.5 px-3 text-right">Days Pending</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-[#D9E2EC]">
+                            {pendingInBankCheques.map(
+                              ({ cheque: c, batch, depositDate, daysPending }) => (
+                                <tr key={c.id} className="hover:bg-[#F4F7FA]/70">
+                                  <td className="py-2.5 px-3 font-mono-num text-[#102A43] whitespace-nowrap">
+                                    {formatIndianDate(depositDate)}
+                                  </td>
+                                  <td className="py-2.5 px-3 font-mono-num text-[#176B87] whitespace-nowrap">
+                                    {batch?.batchRef || '—'}
+                                  </td>
+                                  <td className="py-2.5 px-3 font-mono-num font-bold text-[#102A43]">
+                                    {c.chequeNumber}
+                                  </td>
+                                  <td className="py-2.5 px-3 font-medium text-[#102A43]">
+                                    {c.partyName}
+                                  </td>
+                                  <td className="py-2.5 px-3 text-[#243B53]">
+                                    {c.draweeBank || '—'}
+                                  </td>
+                                  <td className="py-2.5 px-3 text-right font-mono-num font-semibold text-[#102A43]">
+                                    {formatINR(c.amount)}
+                                  </td>
+                                  <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                                    <span
+                                      className={`px-2 py-0.5 text-[11px] font-mono-num font-semibold rounded ${
+                                        daysPending >= 4
+                                          ? 'bg-[#DC2626]/10 text-[#DC2626] border border-[#DC2626]/30'
+                                          : 'bg-[#F59E0B]/15 text-[#B45309] border border-[#F59E0B]/30'
+                                      }`}
+                                    >
+                                      {daysPending} day{daysPending === 1 ? '' : 's'}
+                                    </span>
+                                  </td>
+                                </tr>
+                              )
+                            )}
                           </tbody>
                         </table>
                       </div>

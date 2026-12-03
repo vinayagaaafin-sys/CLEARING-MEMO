@@ -30,6 +30,7 @@ export function buildReturnedChequeExportItems(
       if (
         chq.status !== 'Returned / Bounced' &&
         chq.status !== 'Settled / Recovered' &&
+        chq.status !== 'RECEIVED_VIA_NETBANKING' &&
         chq.status !== 'Re-Deposited' &&
         !chq.bouncedDate
       ) {

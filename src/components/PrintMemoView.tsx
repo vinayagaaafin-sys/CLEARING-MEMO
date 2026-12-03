@@ -24,6 +24,7 @@ import {
   MemoDocumentData,
   paginateMemoCheques,
 } from '../utils/pdfMemoGenerator';
+import { IncludeChequeNumberToggle } from './IncludeChequeNumberToggle';
 
 interface PrintMemoViewProps {
   profile: CorporateProfile;
@@ -31,6 +32,15 @@ interface PrintMemoViewProps {
   batches: ClearingBatch[];
   activeBatchId: string;
   cheques: ChequeEntry[];
+  onLogPdfExport?: (details: {
+    documentType: string;
+    exportChannel: 'PDF_DOWNLOADED' | 'PRINTED';
+    includeChequeNumber: boolean;
+    filename?: string;
+    batchId?: string;
+    batchRef?: string;
+    itemCount?: number;
+  }) => void;
 }
 
 export function PrintMemoView({
@@ -39,11 +49,13 @@ export function PrintMemoView({
   batches,
   activeBatchId,
   cheques,
+  onLogPdfExport,
 }: PrintMemoViewProps) {
   const [selectedBatchId, setSelectedBatchId] = useState<string>(activeBatchId);
   const [groupingMode, setGroupingMode] = useState<'consolidated' | 'by-clearing-type'>(
     'by-clearing-type'
   );
+  const [includeChequeNumber, setIncludeChequeNumber] = useState(true);
   const [excludeComplianceHolds, setExcludeComplianceHolds] = useState(true);
   const [includeClearedToo, setIncludeClearedToo] = useState(true);
   const [simulate55Cheques, setSimulate55Cheques] = useState(false);
@@ -156,10 +168,20 @@ export function PrintMemoView({
     const result = generateBankDepositMemoPDF(
       profile,
       memoDocuments,
-      selectedBatch.batchRef
+      selectedBatch.batchRef,
+      { includeChequeNumber }
     );
     setPdfDownloadNotice(result);
     setPrintFallbackHint(false);
+    onLogPdfExport?.({
+      documentType: 'Deposit Memo PDF',
+      exportChannel: 'PDF_DOWNLOADED',
+      includeChequeNumber,
+      filename: result.filename,
+      batchId: selectedBatch.id,
+      batchRef: selectedBatch.batchRef,
+      itemCount: eligibleCheques.length,
+    });
   };
 
   const handleBrowserPrint = () => {
@@ -167,6 +189,16 @@ export function PrintMemoView({
     window.print();
     if (isInIframe) {
       setPrintFallbackHint(true);
+    }
+    if (memoDocuments.length > 0 && selectedBatch) {
+      onLogPdfExport?.({
+        documentType: 'Deposit Memo Print',
+        exportChannel: 'PRINTED',
+        includeChequeNumber,
+        batchId: selectedBatch.id,
+        batchRef: selectedBatch.batchRef,
+        itemCount: eligibleCheques.length,
+      });
     }
   };
 
@@ -318,6 +350,18 @@ export function PrintMemoView({
               </span>
             </button>
           </div>
+        </div>
+
+        <div className="pt-1 pb-1 border-t border-[#D9E2EC]/70 flex flex-wrap items-center justify-between gap-3">
+          <IncludeChequeNumberToggle
+            value={includeChequeNumber}
+            onChange={setIncludeChequeNumber}
+          />
+          <span className="text-[11px] text-[#627D98]">
+            {includeChequeNumber
+              ? 'Showing Cheque No column on A4 preview & PDF'
+              : 'Cheque No column hidden — Drawee Bank & Party Name columns expanded'}
+          </span>
         </div>
 
         {excludedHolds.length > 0 && excludeComplianceHolds && (
@@ -481,9 +525,11 @@ export function PrintMemoView({
                             <th className="border-r border-slate-300 py-1.5 px-2 text-left w-[72px]">
                               Cheque Date
                             </th>
-                            <th className="border-r border-slate-300 py-1.5 px-2 text-left w-[66px]">
-                              Cheque No
-                            </th>
+                            {includeChequeNumber && (
+                              <th className="border-r border-slate-300 py-1.5 px-2 text-left w-[66px]">
+                                Cheque No
+                              </th>
+                            )}
                             <th className="border-r border-slate-300 py-1.5 px-2 text-left">
                               Drawee Bank &amp; Branch
                             </th>
@@ -500,7 +546,7 @@ export function PrintMemoView({
                           {!page.isFirstPage && (
                             <tr className="bg-slate-50 border-b border-slate-300 font-semibold text-slate-800">
                               <td
-                                colSpan={5}
+                                colSpan={includeChequeNumber ? 5 : 4}
                                 className="border-r border-slate-300 py-1 px-2 text-right italic"
                               >
                                 Brought Forward (B/F) from Page {page.pageNumber - 1}:
@@ -522,9 +568,11 @@ export function PrintMemoView({
                               <td className="border-r border-slate-300 py-1.5 px-2 font-mono-num whitespace-nowrap">
                                 {formatIndianDate(cheque.chequeDate)}
                               </td>
-                              <td className="border-r border-slate-300 py-1.5 px-2 font-mono-num font-semibold text-slate-950">
-                                {cheque.chequeNumber}
-                              </td>
+                              {includeChequeNumber && (
+                                <td className="border-r border-slate-300 py-1.5 px-2 font-mono-num font-semibold text-slate-950">
+                                  {cheque.chequeNumber}
+                                </td>
+                              )}
                               <td className="border-r border-slate-300 py-1.5 px-2 leading-tight">
                                 <div className="font-medium text-slate-900">
                                   {cheque.draweeBank}
@@ -554,7 +602,7 @@ export function PrintMemoView({
                           {!page.isLastPage ? (
                             <tr className="bg-slate-100 border-t border-slate-400 font-bold text-slate-950">
                               <td
-                                colSpan={5}
+                                colSpan={includeChequeNumber ? 5 : 4}
                                 className="border-r border-slate-300 py-1.5 px-2 text-right"
                               >
                                 Carried Forward (C/F) to Page {page.pageNumber + 1} (Page Subtotal:{' '}
@@ -567,7 +615,7 @@ export function PrintMemoView({
                           ) : (
                             <tr className="bg-slate-100 border-t-2 border-slate-900 font-bold text-slate-950 text-[11px]">
                               <td
-                                colSpan={5}
+                                colSpan={includeChequeNumber ? 5 : 4}
                                 className="border-r border-slate-300 py-2 px-2 text-right"
                               >
                                 GRAND TOTAL ({doc.cheques.length} Instruments):

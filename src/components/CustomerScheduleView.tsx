@@ -4,6 +4,7 @@ import {
   ArrowLeft,
   Calculator,
   CalendarCheck2,
+  CalendarClock,
   CalendarDays,
   CheckCircle2,
   ChevronDown,
@@ -12,8 +13,10 @@ import {
   Edit3,
   FileImage,
   Landmark,
+  PauseCircle,
   Plus,
   RefreshCw,
+  RotateCcw,
   Search,
   Sparkles,
   Trash2,
@@ -23,16 +26,20 @@ import { MAJOR_INDIAN_BANKS } from '../data/indianBanks';
 import {
   BankHoliday,
   ChequeEntry,
+  ClearingBatch,
   CompanyBankAccount,
   CompanyWorkspace,
   CustomerChequeSchedule,
   CustomerProfile,
+  DayBookEntry,
   LoanInterestType,
+  RecoveryPaymentMode,
   ScheduleFrequency,
   ScheduleScanDocument,
   ScheduledChequeItem,
 } from '../types/treasury';
 import {
+  daysDiffIso,
   resolveEffectiveWorkingDate,
   toIsoDate,
 } from '../utils/bankHolidays';
@@ -52,11 +59,8 @@ import {
   formatPayeeDisplayName,
   generateCustomerSchedulePdf,
 } from '../utils/pdfCustomerScheduleGenerator';
-import {
-  DailyDepositScheduleWidget,
-  SendToClearingSelection,
-} from './DailyDepositScheduleWidget';
 import { ScheduleDocumentScanner } from './ScheduleDocumentScanner';
+import { IncludeChequeNumberToggle } from './IncludeChequeNumberToggle';
 
 interface CustomerScheduleViewProps {
   company?: CompanyWorkspace;
@@ -64,6 +68,8 @@ interface CustomerScheduleViewProps {
   bankAccounts: CompanyBankAccount[];
   customers?: CustomerProfile[];
   cheques: ChequeEntry[];
+  dayBookEntries?: DayBookEntry[];
+  batches?: ClearingBatch[];
   holidays: BankHoliday[];
   onSaveSchedule: (
     schedule: Omit<CustomerChequeSchedule, 'id' | 'createdAt' | 'updatedAt'>,
@@ -71,11 +77,41 @@ interface CustomerScheduleViewProps {
   ) => void;
   onDeleteSchedule: (scheduleId: string) => void;
   onOpenBankHolidays: () => void;
-  onSendToClearingBatch: (
-    selections: SendToClearingSelection[],
-    depositDate: string,
-    companyBankAccountId: string
-  ) => void;
+  onDeferScheduledCheque?: (params: {
+    scheduleId: string;
+    scheduledChequeId: string;
+    newDate: string;
+    reason: string;
+  }) => { ok: boolean; error?: string } | void;
+  onHoldScheduledCheque?: (params: {
+    scheduleId: string;
+    scheduledChequeId: string;
+    expectedPaymentDate?: string;
+    reason: string;
+  }) => { ok: boolean; error?: string } | void;
+  onReleaseScheduledHold?: (params: {
+    scheduleId: string;
+    scheduledChequeId: string;
+  }) => void;
+  onSettleHoldNetBanking?: (params: {
+    scheduleId: string;
+    scheduledChequeId: string;
+    paymentMode: RecoveryPaymentMode;
+    utrNumber: string;
+    receivingBankAccountId: string;
+    paymentDate: string;
+    amount: number;
+    leafDisposition: 'Returned to Customer' | 'Cancelled & Filed';
+    notes?: string;
+  }) => { ok: boolean; error?: string } | void;
+  onLogPdfExport?: (details: {
+    documentType: string;
+    exportChannel: 'PDF_DOWNLOADED' | 'PRINTED';
+    includeChequeNumber: boolean;
+    filename?: string;
+    customerName?: string;
+    itemCount?: number;
+  }) => void;
 }
 
 export function CustomerScheduleView({
@@ -84,11 +120,17 @@ export function CustomerScheduleView({
   bankAccounts,
   customers = [],
   cheques,
+  dayBookEntries = [],
+  batches = [],
   holidays,
   onSaveSchedule,
   onDeleteSchedule,
   onOpenBankHolidays,
-  onSendToClearingBatch,
+  onDeferScheduledCheque,
+  onHoldScheduledCheque,
+  onReleaseScheduledHold,
+  onSettleHoldNetBanking,
+  onLogPdfExport,
 }: CustomerScheduleViewProps) {
   const todayIso = toIsoDate(new Date());
 
@@ -108,12 +150,54 @@ export function CustomerScheduleView({
   const [pdfExportPayeeAccountId, setPdfExportPayeeAccountId] = useState<string>(
     () => bankAccounts.find((b) => b.isDefault)?.id || bankAccounts[0]?.id || ''
   );
+  const [includeChequeNumberPdf, setIncludeChequeNumberPdf] = useState(true);
   const [pdfNotice, setPdfNotice] = useState<{
     filename: string;
     blobUrl: string;
     customerName: string;
     payeeName: string;
   } | null>(null);
+
+  const [actionBanner, setActionBanner] = useState<{
+    type: 'success' | 'error';
+    message: string;
+  } | null>(null);
+
+  // Defer Date Modal State
+  const [deferTarget, setDeferTarget] = useState<{
+    sch: CustomerChequeSchedule;
+    item: ScheduledChequeItem;
+  } | null>(null);
+  const [deferNewDate, setDeferNewDate] = useState('');
+  const [deferReason, setDeferReason] = useState('Customer requested date shift');
+  const [deferError, setDeferError] = useState<string | null>(null);
+
+  // Hold (Paying via Net Banking) Modal State
+  const [holdTarget, setHoldTarget] = useState<{
+    sch: CustomerChequeSchedule;
+    item: ScheduledChequeItem;
+  } | null>(null);
+  const [holdExpectedDate, setHoldExpectedDate] = useState(todayIso);
+  const [holdReason, setHoldReason] = useState('Customer requested Net Banking / UPI payment');
+  const [holdError, setHoldError] = useState<string | null>(null);
+
+  // Record UTR & Close Leaf Modal State
+  const [settleHoldTarget, setSettleHoldTarget] = useState<{
+    sch: CustomerChequeSchedule;
+    item: ScheduledChequeItem;
+  } | null>(null);
+  const [settleMode, setSettleMode] = useState<RecoveryPaymentMode>('NEFT');
+  const [settleUtr, setSettleUtr] = useState('');
+  const [settleBankId, setSettleBankId] = useState(
+    () => bankAccounts.find((b) => b.isDefault)?.id || bankAccounts[0]?.id || ''
+  );
+  const [settleDate, setSettleDate] = useState(todayIso);
+  const [settleAmount, setSettleAmount] = useState('');
+  const [settleLeafDisposition, setSettleLeafDisposition] = useState<
+    'Returned to Customer' | 'Cancelled & Filed'
+  >('Returned to Customer');
+  const [settleNotes, setSettleNotes] = useState('');
+  const [settleError, setSettleError] = useState<string | null>(null);
 
   // Customer & Loan particulars
   const [customerName, setCustomerName] = useState('');
@@ -229,7 +313,7 @@ export function CustomerScheduleView({
       overrides?.roundDueToNearestRupee ?? roundDueToNearestRupee;
     const nextShift = overrides?.holidayAutoShift ?? holidayAutoShift;
 
-    const lockedRows = rows.filter((r) => r.status !== 'Scheduled');
+    const lockedRows = rows.filter((r) => !isEditableScheduleItem(r));
     const remainingDues = Math.max(0, nextDues - lockedRows.length);
 
     if (remainingDues === 0) {
@@ -533,7 +617,7 @@ export function CustomerScheduleView({
     setHolidayAutoShift(nextShift);
     setRows((prev) =>
       prev.map((item) => {
-        if (item.status !== 'Scheduled') return item;
+        if (!isEditableScheduleItem(item)) return item;
         const resolved = resolveEffectiveWorkingDate(
           item.originalDate,
           nextShift,
@@ -609,10 +693,9 @@ export function CustomerScheduleView({
       prev.map((item) => {
         if (item.id !== rowId) return item;
         const nextOriginal = patch.originalDate ?? item.originalDate;
-        const resolved =
-          item.status === 'Scheduled'
-            ? resolveEffectiveWorkingDate(nextOriginal, holidayAutoShift, holidays)
-            : null;
+        const resolved = isEditableScheduleItem(item)
+          ? resolveEffectiveWorkingDate(nextOriginal, holidayAutoShift, holidays)
+          : null;
         let nextPrincipal = item.principalAmount;
         let nextInterest = item.interestAmount;
         if (patch.amount !== undefined && nextPrincipal !== undefined) {
@@ -715,6 +798,23 @@ export function CustomerScheduleView({
     [cheques]
   );
 
+  const batchById = useMemo(
+    () => new Map(batches.map((b) => [b.id, b])),
+    [batches]
+  );
+
+  const isEditableScheduleItem = (item: ScheduledChequeItem): boolean => {
+    if (item.status === 'Scheduled') return true;
+    if (item.status !== 'In Clearing') return false;
+    const linked = item.clearingChequeId
+      ? chequeById.get(item.clearingChequeId)
+      : undefined;
+    if (!linked) return true;
+    if (linked.status !== 'Draft') return false;
+    const batch = batchById.get(linked.batchId);
+    return !batch?.isLocked;
+  };
+
   const buildActiveWorkspace = (): CompanyWorkspace =>
     company || {
       id: 'active',
@@ -782,6 +882,16 @@ export function CustomerScheduleView({
       schedule: pdfExportTarget,
       selectedPayeeAccount: chosenAcc,
       payeeNameOverride: payeeName,
+      includeChequeNumber: includeChequeNumberPdf,
+    });
+
+    onLogPdfExport?.({
+      documentType: 'Customer Cheque Schedule PDF',
+      exportChannel: 'PDF_DOWNLOADED',
+      includeChequeNumber: includeChequeNumberPdf,
+      filename: result.filename,
+      customerName: pdfExportTarget.customerName,
+      itemCount: (pdfExportTarget.cheques || []).length,
     });
 
     setSelectedPayeeAccountId(pdfExportPayeeAccountId);
@@ -804,6 +914,69 @@ export function CustomerScheduleView({
       return hay.includes(q);
     });
   }, [schedules, searchQuery]);
+
+  const flaggedCustomerNameSet = useMemo(() => {
+    const set = new Set<string>();
+    for (const c of customers) {
+      if (c.firstDueBounceFlagged && !c.firstDueRiskClearedAt && c.partyName) {
+        set.add(c.partyName.trim().toLowerCase());
+      }
+    }
+    return set;
+  }, [customers]);
+
+  const existingUtrSet = useMemo(() => {
+    const set = new Set<string>();
+    for (const chq of cheques) {
+      for (const rec of chq.recoveryPayments || []) {
+        if (rec.refNumber?.trim()) set.add(rec.refNumber.trim().toUpperCase());
+      }
+    }
+    for (const db of dayBookEntries) {
+      if (db.refNo?.trim()) set.add(db.refNo.trim().toUpperCase());
+    }
+    return set;
+  }, [cheques, dayBookEntries]);
+
+  const openDeferModal = (
+    sch: CustomerChequeSchedule,
+    item: ScheduledChequeItem
+  ) => {
+    setDeferTarget({ sch, item });
+    setDeferNewDate(item.effectiveDate);
+    setDeferReason('Customer requested date shift');
+    setDeferError(null);
+  };
+
+  const openHoldModal = (
+    sch: CustomerChequeSchedule,
+    item: ScheduledChequeItem
+  ) => {
+    setHoldTarget({ sch, item });
+    setHoldExpectedDate(item.effectiveDate || todayIso);
+    setHoldReason('Do Not Deposit — Customer paying via Net Banking / UPI');
+    setHoldError(null);
+  };
+
+  const openSettleHoldModal = (
+    sch: CustomerChequeSchedule,
+    item: ScheduledChequeItem
+  ) => {
+    setSettleHoldTarget({ sch, item });
+    setSettleMode('NEFT');
+    setSettleUtr('');
+    setSettleBankId(
+      sch.companyBankAccountId ||
+        bankAccounts.find((b) => b.isDefault)?.id ||
+        bankAccounts[0]?.id ||
+        ''
+    );
+    setSettleDate(todayIso);
+    setSettleAmount(String(item.amount || ''));
+    setSettleLeafDisposition('Returned to Customer');
+    setSettleNotes('');
+    setSettleError(null);
+  };
 
   if (viewMode === 'editor') {
     const editorTotalAmount = round2(
@@ -1411,7 +1584,7 @@ export function CustomerScheduleView({
                     <tbody className="divide-y divide-[#D9E2EC] text-xs">
                       {computeScheduleRowsWithBalance(rows).map(
                         ({ item: row, runningBalance }, idx) => {
-                          const isLockedRow = row.status !== 'Scheduled';
+                          const isLockedRow = !isEditableScheduleItem(row);
                           const wasShifted =
                             row.effectiveDate !== row.originalDate;
                           const isLeaveWarning =
@@ -1672,13 +1845,45 @@ export function CustomerScheduleView({
         </div>
       </section>
 
-      {/* Daily "Cheques to Deposit" Widget */}
-      <DailyDepositScheduleWidget
-        schedules={schedules}
-        bankAccounts={bankAccounts}
-        holidays={holidays}
-        onSendToClearingBatch={onSendToClearingBatch}
-      />
+      {/* Auto-Batching Architecture Info Strip */}
+      <div className="bg-[#102A43] text-white border border-[#102A43] rounded-lg px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 text-xs">
+        <div className="flex items-center gap-2.5">
+          <CheckCircle2 className="w-4 h-4 text-[#14B8A6] shrink-0" aria-hidden="true" />
+          <span>
+            <strong>Zero-Click PDC Auto-Batching Active:</strong> Saving a Customer Schedule automatically computes holiday-adjusted deposit dates (skipping Sundays, 2nd/4th Saturdays &amp; Bank Holidays) and inserts every installment into its Bank Account&apos;s Draft Clearing Batch.
+          </span>
+        </div>
+        <span className="text-[11px] font-mono-num text-[#14B8A6] font-semibold">
+          {schedules.reduce((s, sch) => s + sch.cheques.length, 0)} Total PDCs Managed
+        </span>
+      </div>
+
+      {actionBanner && (
+        <div
+          role="status"
+          className={`px-4 py-3 rounded-lg border text-xs flex items-center justify-between gap-2 ${
+            actionBanner.type === 'success'
+              ? 'bg-[#16A34A]/10 border-[#16A34A]/30 text-[#102A43]'
+              : 'bg-[#DC2626]/10 border-[#DC2626]/30 text-[#DC2626]'
+          }`}
+        >
+          <div className="flex items-center gap-2">
+            {actionBanner.type === 'success' ? (
+              <CheckCircle2 className="w-4 h-4 text-[#16A34A] shrink-0" />
+            ) : (
+              <AlertTriangle className="w-4 h-4 text-[#DC2626] shrink-0" />
+            )}
+            <span>{actionBanner.message}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setActionBanner(null)}
+            className="p-0.5 opacity-70 hover:opacity-100"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
 
       {/* Saved Customer Schedules Directory */}
       <section className="bg-white border border-[#D9E2EC] rounded-lg overflow-hidden shadow-xs">
@@ -1806,8 +2011,18 @@ export function CustomerScheduleView({
                 (c) => c.status === 'In Clearing'
               ).length;
               const clearedCnt = sch.cheques.filter(
-                (c) => c.status === 'Cleared'
+                (c) =>
+                  c.status === 'Cleared' ||
+                  c.status === 'RECEIVED_VIA_NETBANKING' ||
+                  c.status === 'CANCELLED_LEAF_RETURNED'
               ).length;
+              const onHoldCnt = sch.cheques.filter(
+                (c) => c.status === 'ON_HOLD_NETBANKING'
+              ).length;
+              const isCustomerFirstDueFlagged =
+                flaggedCustomerNameSet.has(
+                  sch.customerName.trim().toLowerCase()
+                ) || sch.cheques.some((c) => c.isFirstDueRiskFlagged);
               const firstThumb = sch.scannedDocuments?.find(
                 (d) => d.thumbnailDataUrl
               );
@@ -1843,6 +2058,11 @@ export function CustomerScheduleView({
                           <span className="text-sm font-semibold text-[#102A43]">
                             {sch.customerName}
                           </span>
+                          {isCustomerFirstDueFlagged && (
+                            <span className="px-1.5 py-0.5 text-[10px] font-semibold rounded bg-[#DC2626]/10 text-[#DC2626] border border-[#DC2626]/30">
+                              1ST DUE BOUNCED
+                            </span>
+                          )}
                           {sch.loanRefNo && (
                             <span className="text-xs font-mono-num text-[#176B87]">
                               · Ref: {sch.loanRefNo}
@@ -1884,7 +2104,13 @@ export function CustomerScheduleView({
                           <span aria-hidden="true">·</span>
                           <span className="font-mono-num text-[#627D98]">
                             {scheduledCnt} Scheduled · {inClearingCnt} In Clearing ·{' '}
-                            {clearedCnt} Cleared
+                            {clearedCnt} Paid
+                            {onHoldCnt > 0 ? (
+                              <span className="text-[#B45309] font-semibold">
+                                {' '}
+                                · {onHoldCnt} Hold (NB)
+                              </span>
+                            ) : null}
                           </span>
                           {sch.scannedDocuments.length > 0 && (
                             <>
@@ -1951,7 +2177,7 @@ export function CustomerScheduleView({
                               </strong>
                             </span>
                             <span>
-                              Paid (Cleared):{' '}
+                              Paid (Cleared / NB):{' '}
                               <strong className="text-[#16A34A]">
                                 {formatINR(paidSum)}
                               </strong>
@@ -1996,6 +2222,9 @@ export function CustomerScheduleView({
                                 <th className="py-2 px-3 text-right">
                                   Balance (₹)
                                 </th>
+                                <th className="py-2 px-3 text-right">
+                                  PDC Actions
+                                </th>
                               </tr>
                             </thead>
                             <tbody className="divide-y divide-[#D9E2EC]">
@@ -2006,10 +2235,26 @@ export function CustomerScheduleView({
                                   item,
                                   chequeById
                                 );
+                                const canDeferOrHold =
+                                  !paidInfo.isPaid &&
+                                  isEditableScheduleItem(item);
+                                const isOnHold =
+                                  item.status === 'ON_HOLD_NETBANKING';
+
                                 return (
                                   <tr key={item.id} className="hover:bg-[#F4F7FA]/70">
                                     <td className="py-2 px-3 font-mono-num text-[#627D98]">
-                                      {item.dueNumber ?? idx + 1}
+                                      <div className="flex items-center gap-1">
+                                        <span>{item.dueNumber ?? idx + 1}</span>
+                                        {item.isFirstDueRiskFlagged && (
+                                          <span
+                                            title="Customer bounced on 1st installment"
+                                            className="px-1 py-0.5 text-[9px] font-semibold rounded bg-[#DC2626]/10 text-[#DC2626] border border-[#DC2626]/25"
+                                          >
+                                            RISK
+                                          </span>
+                                        )}
+                                      </div>
                                     </td>
                                     <td className="py-2 px-3 font-mono-num text-[#627D98]">
                                       {formatIndianDate(item.originalDate)}
@@ -2020,13 +2265,15 @@ export function CustomerScheduleView({
                                       </span>
                                       {wasShifted && (
                                         <span className="ml-2 text-[10px] font-semibold px-1.5 py-0.5 rounded bg-[#F59E0B]/10 text-[#B45309] border border-[#F59E0B]/30">
-                                          Shifted (Holiday)
+                                          {item.deferralCount
+                                            ? `Deferred ×${item.deferralCount}`
+                                            : 'Shifted (Holiday)'}
                                         </span>
                                       )}
                                       {item.shiftReason && (
-                                        <span className="ml-1.5 text-[10px] text-[#B45309]">
+                                        <div className="text-[10px] text-[#B45309] mt-0.5">
                                           {item.shiftReason}
-                                        </span>
+                                        </div>
                                       )}
                                     </td>
                                     <td className="py-2 px-3 font-mono-num font-semibold text-[#176B87]">
@@ -2054,6 +2301,8 @@ export function CustomerScheduleView({
                                             : paidInfo.effectiveStatus ===
                                               'In Clearing'
                                             ? 'text-[#2563EB]'
+                                            : isOnHold
+                                            ? 'text-[#B45309]'
                                             : 'text-[#64748B]'
                                         }`}
                                       >
@@ -2062,9 +2311,95 @@ export function CustomerScheduleView({
                                           ? ` (${item.clearingBatchRef})`
                                           : ''}
                                       </span>
+                                      {isOnHold && (
+                                        <div className="text-[10px] text-[#B45309] mt-0.5">
+                                          {item.holdExpectedPaymentDate
+                                            ? `Exp: ${formatIndianDate(item.holdExpectedPaymentDate)} · `
+                                            : ''}
+                                          {item.holdReason || 'Do Not Deposit'}
+                                        </div>
+                                      )}
+                                      {item.settlementUtr && (
+                                        <div className="text-[10px] font-mono-num text-[#16A34A] mt-0.5">
+                                          UTR: {item.settlementUtr}
+                                          {item.physicalLeafDisposition
+                                            ? ` · Leaf: ${item.physicalLeafDisposition}`
+                                            : ''}
+                                        </div>
+                                      )}
                                     </td>
                                     <td className="py-2 px-3 text-right font-mono-num font-semibold text-[#102A43]">
                                       {formatINR(item.balance ?? runningBalance)}
+                                    </td>
+                                    <td className="py-2 px-3 text-right whitespace-nowrap">
+                                      {canDeferOrHold && (
+                                        <div className="inline-flex items-center gap-1.5">
+                                          {onDeferScheduledCheque && (
+                                            <button
+                                              type="button"
+                                              onClick={() =>
+                                                openDeferModal(sch, item)
+                                              }
+                                              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-[#243B53] bg-white border border-[#D9E2EC] rounded hover:bg-[#F4F7FA] whitespace-nowrap shrink-0"
+                                            >
+                                              <CalendarClock className="w-3 h-3 text-[#176B87]" />
+                                              <span>Defer Date</span>
+                                            </button>
+                                          )}
+                                          {onHoldScheduledCheque && (
+                                            <button
+                                              type="button"
+                                              onClick={() =>
+                                                openHoldModal(sch, item)
+                                              }
+                                              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-[#B45309] bg-[#F59E0B]/10 border border-[#F59E0B]/30 rounded hover:bg-[#F59E0B]/20 whitespace-nowrap shrink-0"
+                                            >
+                                              <PauseCircle className="w-3 h-3" />
+                                              <span>Hold (Net Banking)</span>
+                                            </button>
+                                          )}
+                                        </div>
+                                      )}
+                                      {isOnHold && (
+                                        <div className="inline-flex items-center gap-1.5">
+                                          {onSettleHoldNetBanking && (
+                                            <button
+                                              type="button"
+                                              onClick={() =>
+                                                openSettleHoldModal(sch, item)
+                                              }
+                                              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold text-[#102A43] bg-[#14B8A6] rounded hover:bg-[#0D9488] whitespace-nowrap shrink-0"
+                                            >
+                                              <CheckCircle2 className="w-3 h-3" />
+                                              <span>Record UTR &amp; Close Leaf</span>
+                                            </button>
+                                          )}
+                                          {onReleaseScheduledHold && (
+                                            <button
+                                              type="button"
+                                              onClick={() => {
+                                                onReleaseScheduledHold({
+                                                  scheduleId: sch.id,
+                                                  scheduledChequeId: item.id,
+                                                });
+                                                setActionBanner({
+                                                  type: 'success',
+                                                  message: `Released Net Banking hold on Cheque #${item.chequeNumber} (${sch.customerName}). Auto-assigned back to its Draft clearing batch.`,
+                                                });
+                                              }}
+                                              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-[#243B53] bg-white border border-[#D9E2EC] rounded hover:bg-[#F4F7FA] whitespace-nowrap shrink-0"
+                                            >
+                                              <RotateCcw className="w-3 h-3 text-[#627D98]" />
+                                              <span>Release Hold</span>
+                                            </button>
+                                          )}
+                                        </div>
+                                      )}
+                                      {!canDeferOrHold && !isOnHold && (
+                                        <span className="text-[11px] text-[#627D98]">
+                                          —
+                                        </span>
+                                      )}
                                     </td>
                                   </tr>
                                 );
@@ -2189,6 +2524,18 @@ export function CustomerScheduleView({
                     </p>
                   )}
                 </div>
+
+                <div className="pt-2 border-t border-[#D9E2EC] space-y-1.5">
+                  <IncludeChequeNumberToggle
+                    value={includeChequeNumberPdf}
+                    onChange={setIncludeChequeNumberPdf}
+                  />
+                  <p className="text-[11px] text-[#627D98]">
+                    {includeChequeNumberPdf
+                      ? 'Cheque No column will be displayed in the schedule table.'
+                      : 'Cheque No column will be hidden and Due Date / Bank columns expanded.'}
+                  </p>
+                </div>
               </div>
 
               <div className="px-5 py-3.5 border-t border-[#D9E2EC] bg-[#F4F7FA] flex items-center justify-end gap-2.5">
@@ -2212,6 +2559,510 @@ export function CustomerScheduleView({
           </div>
         );
       })()}
+
+      {/* Modal 1: Defer PDC Date (with Holiday Auto-Shift & 90-Day RBI Stale Guard) */}
+      {deferTarget && (() => {
+        const preview = deferNewDate
+          ? resolveEffectiveWorkingDate(deferNewDate, true, holidays)
+          : null;
+        const staleDays = preview
+          ? daysDiffIso(preview.effectiveDate, deferTarget.item.originalDate)
+          : 0;
+        const isStaleBlocked = staleDays > 90;
+
+        return (
+          <div
+            className="fixed inset-0 z-50 bg-[#102A43]/60 flex items-center justify-center p-4"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="defer-pdc-title"
+          >
+            <div className="bg-white border border-[#D9E2EC] rounded-lg max-w-md w-full overflow-hidden shadow-xl">
+              <div className="px-5 py-3.5 border-b border-[#D9E2EC] bg-[#F4F7FA] flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2">
+                  <CalendarClock className="w-4 h-4 text-[#176B87]" />
+                  <h3
+                    id="defer-pdc-title"
+                    className="text-sm font-semibold text-[#102A43]"
+                  >
+                    Defer PDC Deposit Date
+                  </h3>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setDeferTarget(null)}
+                  className="p-1 text-[#627D98] hover:text-[#102A43] rounded"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="p-5 space-y-4 text-xs">
+                <div className="p-3 bg-[#F4F7FA] border border-[#D9E2EC] rounded-md space-y-1">
+                  <div className="flex justify-between">
+                    <span className="text-[#627D98]">Party:</span>
+                    <strong className="text-[#102A43]">
+                      {deferTarget.sch.customerName}
+                    </strong>
+                  </div>
+                  <div className="flex justify-between font-mono-num">
+                    <span className="text-[#627D98]">Cheque #:</span>
+                    <strong className="text-[#102A43]">
+                      {deferTarget.item.chequeNumber} ·{' '}
+                      {formatINR(deferTarget.item.amount)}
+                    </strong>
+                  </div>
+                  <div className="flex justify-between font-mono-num">
+                    <span className="text-[#627D98]">Original Leaf Date:</span>
+                    <strong className="text-[#243B53]">
+                      {formatIndianDate(deferTarget.item.originalDate)}
+                    </strong>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-[#243B53] mb-1">
+                    Requested New Deposit Date <span className="text-[#DC2626]">*</span>
+                  </label>
+                  <input
+                    type="date"
+                    value={deferNewDate}
+                    onChange={(e) => {
+                      setDeferNewDate(e.target.value);
+                      setDeferError(null);
+                    }}
+                    className="w-full px-3 py-2 text-xs font-mono-num border border-[#D9E2EC] rounded-md bg-white text-[#102A43] focus:outline-none focus:ring-2 focus:ring-[#14B8A6]/30 focus:border-[#176B87]"
+                  />
+                  {preview && (
+                    <div className="mt-1.5 text-[11px] space-y-0.5">
+                      <div className="text-[#243B53]">
+                        Effective Working Deposit Date:{' '}
+                        <strong className="font-mono-num text-[#102A43]">
+                          {formatIndianDate(preview.effectiveDate)}
+                        </strong>
+                        {preview.shiftReason && (
+                          <span className="ml-1.5 text-[#B45309]">
+                            ({preview.shiftReason})
+                          </span>
+                        )}
+                      </div>
+                      <div
+                        className={`font-mono-num ${
+                          isStaleBlocked ? 'text-[#DC2626] font-semibold' : 'text-[#627D98]'
+                        }`}
+                      >
+                        Instrument Age from Original Date: {staleDays} / 90 days max
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {isStaleBlocked && (
+                  <div className="p-2.5 bg-[#DC2626]/10 border border-[#DC2626]/30 rounded text-[11px] text-[#DC2626] flex items-start gap-2">
+                    <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                    <span>
+                      RBI 90-day stale cheque guard: Cannot defer beyond 90 days from the original cheque date ({formatIndianDate(deferTarget.item.originalDate)}). Collect a fresh cheque leaf or hold for Net Banking.
+                    </span>
+                  </div>
+                )}
+
+                <div>
+                  <label className="block text-xs font-medium text-[#243B53] mb-1">
+                    Reason / Audit Note <span className="text-[#DC2626]">*</span>
+                  </label>
+                  <input
+                    type="text"
+                    value={deferReason}
+                    onChange={(e) => setDeferReason(e.target.value)}
+                    placeholder="e.g., Customer requested 5-day extension over call"
+                    className="w-full px-3 py-2 text-xs border border-[#D9E2EC] rounded-md bg-white text-[#243B53] focus:outline-none focus:ring-2 focus:ring-[#14B8A6]/30 focus:border-[#176B87]"
+                  />
+                </div>
+
+                {deferError && (
+                  <p className="text-xs text-[#DC2626] font-medium">
+                    {deferError}
+                  </p>
+                )}
+              </div>
+
+              <div className="px-5 py-3.5 border-t border-[#D9E2EC] bg-[#F4F7FA] flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setDeferTarget(null)}
+                  className="px-4 py-2 text-xs font-medium text-[#243B53] bg-white border border-[#D9E2EC] rounded-md hover:bg-[#F4F7FA]"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={!deferNewDate || !deferReason.trim() || isStaleBlocked}
+                  onClick={() => {
+                    if (!onDeferScheduledCheque || !deferTarget) return;
+                    const res = onDeferScheduledCheque({
+                      scheduleId: deferTarget.sch.id,
+                      scheduledChequeId: deferTarget.item.id,
+                      newDate: deferNewDate,
+                      reason: deferReason.trim(),
+                    });
+                    if (res && !res.ok) {
+                      setDeferError(res.error || 'Could not defer PDC date.');
+                      return;
+                    }
+                    setActionBanner({
+                      type: 'success',
+                      message: `Deferred Cheque #${deferTarget.item.chequeNumber} (${deferTarget.sch.customerName}) to ${formatIndianDate(preview?.effectiveDate || deferNewDate)}.`,
+                    });
+                    setDeferTarget(null);
+                  }}
+                  className="px-4 py-2 text-xs font-semibold text-[#102A43] bg-[#14B8A6] rounded-md hover:bg-[#0D9488] disabled:opacity-45 transition-colors"
+                >
+                  Confirm Deferral
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* Modal 2: Hold PDC — Paying via Net Banking */}
+      {holdTarget && (
+        <div
+          className="fixed inset-0 z-50 bg-[#102A43]/60 flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="hold-nb-title"
+        >
+          <div className="bg-white border border-[#D9E2EC] rounded-lg max-w-md w-full overflow-hidden shadow-xl">
+            <div className="px-5 py-3.5 border-b border-[#D9E2EC] bg-[#F4F7FA] flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <PauseCircle className="w-4 h-4 text-[#B45309]" />
+                <h3
+                  id="hold-nb-title"
+                  className="text-sm font-semibold text-[#102A43]"
+                >
+                  Do Not Deposit — Hold for Net Banking
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setHoldTarget(null)}
+                className="p-1 text-[#627D98] hover:text-[#102A43] rounded"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4 text-xs">
+              <div className="p-3 bg-[#F59E0B]/10 border border-[#F59E0B]/30 rounded-md text-[#243B53]">
+                Cheque <strong>#{holdTarget.item.chequeNumber}</strong> (
+                <strong className="font-mono-num">
+                  {formatINR(holdTarget.item.amount)}
+                </strong>
+                ) for <strong>{holdTarget.sch.customerName}</strong> will be excluded from Daily Clearing Batches until the customer transfers via NEFT/IMPS/UPI.
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-[#243B53] mb-1">
+                  Expected Net Banking Payment Date
+                </label>
+                <input
+                  type="date"
+                  value={holdExpectedDate}
+                  onChange={(e) => setHoldExpectedDate(e.target.value)}
+                  className="w-full px-3 py-2 text-xs font-mono-num border border-[#D9E2EC] rounded-md bg-white text-[#102A43]"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-[#243B53] mb-1">
+                  Hold Reason <span className="text-[#DC2626]">*</span>
+                </label>
+                <input
+                  type="text"
+                  value={holdReason}
+                  onChange={(e) => {
+                    setHoldReason(e.target.value);
+                    setHoldError(null);
+                  }}
+                  className="w-full px-3 py-2 text-xs border border-[#D9E2EC] rounded-md bg-white text-[#243B53]"
+                />
+              </div>
+
+              {holdError && (
+                <p className="text-xs text-[#DC2626] font-medium">
+                  {holdError}
+                </p>
+              )}
+            </div>
+
+            <div className="px-5 py-3.5 border-t border-[#D9E2EC] bg-[#F4F7FA] flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setHoldTarget(null)}
+                className="px-4 py-2 text-xs font-medium text-[#243B53] bg-white border border-[#D9E2EC] rounded-md hover:bg-[#F4F7FA]"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={!holdReason.trim()}
+                onClick={() => {
+                  if (!onHoldScheduledCheque) return;
+                  const res = onHoldScheduledCheque({
+                    scheduleId: holdTarget.sch.id,
+                    scheduledChequeId: holdTarget.item.id,
+                    expectedPaymentDate: holdExpectedDate || undefined,
+                    reason: holdReason.trim(),
+                  });
+                  if (res && !res.ok) {
+                    setHoldError(res.error || 'Could not place cheque on hold.');
+                    return;
+                  }
+                  setActionBanner({
+                    type: 'success',
+                    message: `Placed Cheque #${holdTarget.item.chequeNumber} (${holdTarget.sch.customerName}) on Net Banking Hold & removed from Draft Clearing Batch.`,
+                  });
+                  setHoldTarget(null);
+                }}
+                className="px-4 py-2 text-xs font-semibold text-white bg-[#B45309] rounded-md hover:bg-[#92400E] disabled:opacity-45 transition-colors"
+              >
+                Place on Net Banking Hold
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal 3: Record UTR & Close Leaf (for ON_HOLD_NETBANKING) */}
+      {settleHoldTarget && (
+        <div
+          className="fixed inset-0 z-50 bg-[#102A43]/60 flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="settle-hold-title"
+        >
+          <div className="bg-white border border-[#D9E2EC] rounded-lg max-w-lg w-full overflow-hidden shadow-xl">
+            <div className="px-5 py-3.5 border-b border-[#D9E2EC] bg-[#F4F7FA] flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <CheckCircle2 className="w-4 h-4 text-[#16A34A]" />
+                <h3
+                  id="settle-hold-title"
+                  className="text-sm font-semibold text-[#102A43]"
+                >
+                  Record UTR &amp; Close Held PDC Leaf
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSettleHoldTarget(null)}
+                className="p-1 text-[#627D98] hover:text-[#102A43] rounded"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4 text-xs">
+              <div className="p-3 bg-[#F4F7FA] border border-[#D9E2EC] rounded-md flex items-center justify-between gap-3">
+                <div>
+                  <div className="font-semibold text-[#102A43]">
+                    {settleHoldTarget.sch.customerName}
+                  </div>
+                  <div className="text-[11px] text-[#627D98] font-mono-num">
+                    Held Leaf #{settleHoldTarget.item.chequeNumber} · Due:{' '}
+                    {formatINR(settleHoldTarget.item.amount)}
+                  </div>
+                </div>
+                <span className="px-2 py-0.5 text-[10px] font-semibold rounded bg-[#F59E0B]/15 text-[#B45309] border border-[#F59E0B]/30">
+                  ON HOLD (NB)
+                </span>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-[#243B53] mb-1">
+                    Payment Mode <span className="text-[#DC2626]">*</span>
+                  </label>
+                  <select
+                    value={settleMode}
+                    onChange={(e) => {
+                      setSettleMode(e.target.value as RecoveryPaymentMode);
+                      setSettleError(null);
+                    }}
+                    className="w-full px-3 py-2 text-xs border border-[#D9E2EC] rounded-md bg-white text-[#243B53]"
+                  >
+                    <option value="NEFT">NEFT</option>
+                    <option value="IMPS">IMPS</option>
+                    <option value="RTGS">RTGS</option>
+                    <option value="UPI">UPI</option>
+                    <option value="Cash">Cash</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-[#243B53] mb-1">
+                    {settleMode === 'Cash'
+                      ? 'Receipt Ref (Optional)'
+                      : 'UTR / Bank Reference No *'}
+                  </label>
+                  <input
+                    type="text"
+                    value={settleUtr}
+                    onChange={(e) => {
+                      setSettleUtr(e.target.value);
+                      setSettleError(null);
+                    }}
+                    placeholder={
+                      settleMode === 'Cash'
+                        ? 'e.g., CASH-RCPT-104'
+                        : 'e.g., HDFC526309812345'
+                    }
+                    className="w-full px-3 py-2 text-xs font-mono-num border border-[#D9E2EC] rounded-md bg-white text-[#102A43]"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-[#243B53] mb-1">
+                    Receiving Bank / Book
+                  </label>
+                  <select
+                    value={settleMode === 'Cash' ? 'CASH' : settleBankId}
+                    disabled={settleMode === 'Cash'}
+                    onChange={(e) => setSettleBankId(e.target.value)}
+                    className="w-full px-2.5 py-2 text-xs border border-[#D9E2EC] rounded-md bg-white text-[#243B53] disabled:bg-[#F4F7FA]"
+                  >
+                    {settleMode === 'Cash' ? (
+                      <option value="CASH">Cash Book</option>
+                    ) : (
+                      bankAccounts.map((acc) => (
+                        <option key={acc.id} value={acc.id}>
+                          {acc.bankName} ({acc.accountNumber})
+                        </option>
+                      ))
+                    )}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-[#243B53] mb-1">
+                    Payment Date <span className="text-[#DC2626]">*</span>
+                  </label>
+                  <input
+                    type="date"
+                    value={settleDate}
+                    onChange={(e) => setSettleDate(e.target.value)}
+                    className="w-full px-2.5 py-2 text-xs font-mono-num border border-[#D9E2EC] rounded-md bg-white text-[#102A43]"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-[#243B53] mb-1">
+                    Amount Received (₹) <span className="text-[#DC2626]">*</span>
+                  </label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    min="0.01"
+                    value={settleAmount}
+                    onChange={(e) => setSettleAmount(e.target.value)}
+                    className="w-full px-2.5 py-2 text-xs font-mono-num font-semibold border border-[#D9E2EC] rounded-md bg-white text-[#102A43]"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-[#243B53] mb-1">
+                  Physical Cheque Leaf Disposition
+                </label>
+                <select
+                  value={settleLeafDisposition}
+                  onChange={(e) =>
+                    setSettleLeafDisposition(
+                      e.target.value as 'Returned to Customer' | 'Cancelled & Filed'
+                    )
+                  }
+                  className="w-full px-3 py-2 text-xs border border-[#D9E2EC] rounded-md bg-white text-[#243B53]"
+                >
+                  <option value="Returned to Customer">
+                    Returned to Customer
+                  </option>
+                  <option value="Cancelled & Filed">Cancelled &amp; Filed</option>
+                </select>
+              </div>
+
+              {settleError && (
+                <p className="text-xs text-[#DC2626] font-medium">
+                  {settleError}
+                </p>
+              )}
+            </div>
+
+            <div className="px-5 py-3.5 border-t border-[#D9E2EC] bg-[#F4F7FA] flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setSettleHoldTarget(null)}
+                className="px-4 py-2 text-xs font-medium text-[#243B53] bg-white border border-[#D9E2EC] rounded-md hover:bg-[#F4F7FA]"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  if (!onSettleHoldNetBanking || !settleHoldTarget) return;
+                  const cleanUtr = settleUtr.trim();
+                  if (settleMode !== 'Cash' && cleanUtr.length < 4) {
+                    setSettleError(
+                      'UTR / Bank Reference Number is mandatory for Net Banking / UPI transfers.'
+                    );
+                    return;
+                  }
+                  if (
+                    settleMode !== 'Cash' &&
+                    existingUtrSet.has(cleanUtr.toUpperCase())
+                  ) {
+                    setSettleError(
+                      `Duplicate UTR "${cleanUtr}" already exists in Day Book or Recovery Ledger.`
+                    );
+                    return;
+                  }
+                  const amt = Number(settleAmount) || 0;
+                  if (amt <= 0) {
+                    setSettleError('Amount received must be greater than ₹0.');
+                    return;
+                  }
+                  const res = onSettleHoldNetBanking({
+                    scheduleId: settleHoldTarget.sch.id,
+                    scheduledChequeId: settleHoldTarget.item.id,
+                    paymentMode: settleMode,
+                    utrNumber: cleanUtr || `CASH-${settleHoldTarget.item.chequeNumber}`,
+                    receivingBankAccountId:
+                      settleMode === 'Cash' ? 'CASH' : settleBankId,
+                    paymentDate: settleDate,
+                    amount: amt,
+                    leafDisposition: settleLeafDisposition,
+                    notes: settleNotes.trim() || undefined,
+                  });
+                  if (res && !res.ok) {
+                    setSettleError(res.error || 'Failed to settle held PDC.');
+                    return;
+                  }
+                  setActionBanner({
+                    type: 'success',
+                    message: `Recorded ${settleMode} receipt (${formatINR(amt)}) with Ref ${cleanUtr || 'CASH'}, posted to Day Book, and marked leaf "${settleLeafDisposition}".`,
+                  });
+                  setSettleHoldTarget(null);
+                }}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-[#102A43] bg-[#14B8A6] rounded-md hover:bg-[#0D9488] transition-colors"
+              >
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                <span>Confirm Receipt &amp; Post Day Book</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

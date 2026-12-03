@@ -214,6 +214,7 @@ const DEFAULT_PROFILE: CompanyWorkspace['profile'] = {
   defaultMaker: 'Maker',
   defaultChecker: 'Checker',
   checkerPassword: '',
+  maxPresentationsAllowed: 2,
   signatory1Name: '',
   signatory1Designation: '',
   signatory2Name: '',
@@ -308,19 +309,42 @@ function normalizeCompanyWorkspace(
       }))
     : [];
   const batches = Array.isArray(comp.batches) ? comp.batches : [];
+  const maxPresLimit =
+    typeof comp.profile?.maxPresentationsAllowed === 'number' &&
+    comp.profile.maxPresentationsAllowed >= 1
+      ? Math.floor(comp.profile.maxPresentationsAllowed)
+      : 2;
+
   const cheques: ChequeEntry[] = Array.isArray(comp.cheques)
     ? comp.cheques.map((chq) => {
-        if (chq.status === 'Returned / Bounced' && !chq.returnUpdatedTimestamp) {
-          return {
-            ...chq,
-            returnUpdatedTimestamp:
-              chq.updatedAt ||
+        const hasBounce =
+          Boolean(chq.hasBounceHistory) ||
+          chq.status === 'Returned / Bounced' ||
+          chq.status === 'Settled / Recovered' ||
+          chq.status === 'RECEIVED_VIA_NETBANKING' ||
+          chq.status === 'Re-Deposited' ||
+          Boolean(chq.bouncedDate);
+        const presCount =
+          typeof chq.presentationCount === 'number' && chq.presentationCount >= 1
+            ? chq.presentationCount
+            : 1;
+        const returnUpdatedTimestamp =
+          chq.status === 'Returned / Bounced' && !chq.returnUpdatedTimestamp
+            ? chq.updatedAt ||
               (chq.bouncedDate
                 ? toIsoTimestamp(chq.bouncedDate, '09:00:00.000Z')
-                : chq.createdAt || new Date().toISOString()),
-          };
-        }
-        return chq;
+                : chq.createdAt || new Date().toISOString())
+            : chq.returnUpdatedTimestamp;
+        return {
+          ...chq,
+          presentationCount: presCount,
+          hasBounceHistory: hasBounce,
+          maxPresentationsReached:
+            typeof chq.maxPresentationsReached === 'boolean'
+              ? chq.maxPresentationsReached
+              : hasBounce && presCount >= maxPresLimit,
+          returnUpdatedTimestamp,
+        };
       })
     : [];
   const hasCustomers = Array.isArray(comp.customers);
@@ -385,6 +409,9 @@ function normalizeCompanyWorkspace(
           }),
       }))
     : [];
+  const reconciledStatements = Array.isArray(comp.reconciledStatements)
+    ? comp.reconciledStatements
+    : [];
 
   const hasValidActiveBatch =
     typeof comp.activeBatchId === 'string' &&
@@ -396,6 +423,7 @@ function normalizeCompanyWorkspace(
     profile: {
       ...DEFAULT_PROFILE,
       ...(comp.profile || {}),
+      maxPresentationsAllowed: maxPresLimit,
     },
     bankAccounts,
     batches,
@@ -409,6 +437,7 @@ function normalizeCompanyWorkspace(
     chequeSchedules,
     bankHolidays,
     dayBookEntries,
+    reconciledStatements,
   };
 }
 
@@ -501,6 +530,7 @@ export function loadTreasuryState(): TreasuryState {
           chequeSchedules: c.chequeSchedules || [],
           bankHolidays: c.bankHolidays || getDefaultIndianBankHolidays(),
           dayBookEntries: c.dayBookEntries || [],
+          reconciledStatements: c.reconciledStatements || [],
         })),
         auditLogs: buildBackfillAuditLogs(SEED_TREASURY_STATE.companies),
       };
@@ -552,6 +582,7 @@ export function resetTreasuryState(): TreasuryState {
       chequeSchedules: c.chequeSchedules || [],
       bankHolidays: c.bankHolidays || getDefaultIndianBankHolidays(),
       dayBookEntries: c.dayBookEntries || [],
+      reconciledStatements: c.reconciledStatements || [],
     })),
     auditLogs: buildBackfillAuditLogs(SEED_TREASURY_STATE.companies),
   };
@@ -715,12 +746,17 @@ export function findDuplicateCheque(
   const normBank = draweeBank.trim().toLowerCase();
   if (!normNo || !normBank) return undefined;
   const self = excludeId ? cheques.find((c) => c.id === excludeId) : undefined;
+  const selfRootId = self?.rootChequeId || self?.id;
   return cheques.find(
     (c) =>
       c.id !== excludeId &&
       c.status !== 'Re-Deposited' &&
       c.id !== self?.reDepositedFromChequeId &&
       c.reDepositedFromChequeId !== excludeId &&
+      (!selfRootId ||
+        (c.id !== selfRootId &&
+          c.rootChequeId !== selfRootId &&
+          c.parentChequeId !== excludeId)) &&
       c.chequeNumber.trim() === normNo &&
       c.draweeBank.trim().toLowerCase() === normBank
   );

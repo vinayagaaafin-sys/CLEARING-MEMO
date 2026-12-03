@@ -110,16 +110,19 @@ export function generateReturnAcknowledgementPDF(params: {
   signatoryName: string;
   signatoryDesignation: string;
   scopeLabel: string;
+  includeChequeNumber?: boolean;
 }): { filename: string; blobUrl: string } {
   const {
     profile,
     documents,
     letterDate,
-    bearer,
-    signatoryName,
-    signatoryDesignation,
+    signatoryName: _signatoryName,
+    signatoryDesignation: _signatoryDesignation,
     scopeLabel,
+    includeChequeNumber = true,
   } = params;
+  void _signatoryName;
+  void _signatoryDesignation;
 
   const pdf = new jsPDF({
     orientation: 'portrait',
@@ -132,15 +135,24 @@ export function generateReturnAcknowledgementPDF(params: {
   const RIGHT = 198;
   const WIDTH = RIGHT - LEFT; // 186mm
 
-  // Required 6 columns (sum = 186mm)
-  const COLS = [
-    { key: 'sno', label: 'S.No', x: 12, w: 10, align: 'center' as const },
-    { key: 'chqno', label: 'Cheque No.', x: 22, w: 23, align: 'left' as const },
-    { key: 'date', label: 'Cheque Date', x: 45, w: 23, align: 'left' as const },
-    { key: 'customer', label: 'Customer Name', x: 68, w: 47, align: 'left' as const },
-    { key: 'amount', label: 'Amount (Rs.)', x: 115, w: 32, align: 'right' as const },
-    { key: 'reason', label: 'Reason of Return', x: 147, w: 51, align: 'left' as const },
-  ];
+  // Columns (sum = 186mm)
+  const COLS = includeChequeNumber
+    ? [
+        { key: 'sno', label: 'S.No', x: 12, w: 10, align: 'center' as const },
+        { key: 'chqno', label: 'Cheque No.', x: 22, w: 23, align: 'left' as const },
+        { key: 'date', label: 'Cheque Date', x: 45, w: 23, align: 'left' as const },
+        { key: 'customer', label: 'Customer Name', x: 68, w: 47, align: 'left' as const },
+        { key: 'amount', label: 'Amount (Rs.)', x: 115, w: 32, align: 'right' as const },
+        { key: 'reason', label: 'Reason of Return', x: 147, w: 51, align: 'left' as const },
+      ]
+    : [
+        { key: 'sno', label: 'S.No', x: 12, w: 10, align: 'center' as const },
+        { key: 'date', label: 'Cheque Date', x: 22, w: 25, align: 'left' as const },
+        { key: 'customer', label: 'Customer Name', x: 47, w: 63, align: 'left' as const },
+        { key: 'amount', label: 'Amount (Rs.)', x: 110, w: 32, align: 'right' as const },
+        { key: 'reason', label: 'Reason of Return', x: 142, w: 56, align: 'left' as const },
+      ];
+  const colByKey = new Map(COLS.map((c) => [c.key, c]));
 
   let isFirstPdfPage = true;
 
@@ -371,11 +383,18 @@ export function generateReturnAcknowledgementPDF(params: {
       y += headerH;
 
       // Data Rows
+      const snoCol = colByKey.get('sno')!;
+      const chqNoCol = colByKey.get('chqno');
+      const dateCol = colByKey.get('date')!;
+      const custCol = colByKey.get('customer')!;
+      const amountCol = colByKey.get('amount')!;
+      const reasonCol = colByKey.get('reason')!;
+
       for (const { serialNo, cheque } of page.rows) {
         const reasonStr = asciiSafe(cheque.bounceReason || 'Reason Not Specified');
         pdf.setFont('helvetica', 'normal');
         pdf.setFontSize(7);
-        const reasonLines = pdf.splitTextToSize(reasonStr, 47.5).slice(0, 2);
+        const reasonLines = pdf.splitTextToSize(reasonStr, reasonCol.w - 3.5).slice(0, 2);
         const rowH = Math.max(9.2, reasonLines.length * 3.5 + 3.2);
 
         pdf.setDrawColor(203, 213, 225);
@@ -391,33 +410,41 @@ export function generateReturnAcknowledgementPDF(params: {
         pdf.setFont('courier', 'normal');
         pdf.setFontSize(7.5);
         pdf.setTextColor(71, 85, 105);
-        pdf.text(String(serialNo), 17, y + 5.2, { align: 'center' });
+        pdf.text(String(serialNo), snoCol.x + snoCol.w / 2, y + 5.2, { align: 'center' });
 
-        // Cheque Number
-        pdf.setFont('courier', 'bold');
-        pdf.setTextColor(15, 23, 42);
-        pdf.text(asciiSafe(cheque.chequeNumber), 23.8, y + 5.2);
+        // Cheque Number (when enabled)
+        if (chqNoCol) {
+          pdf.setFont('courier', 'bold');
+          pdf.setTextColor(15, 23, 42);
+          pdf.text(asciiSafe(cheque.chequeNumber), chqNoCol.x + 1.8, y + 5.2);
+        }
 
         // Cheque Date
         pdf.setFont('courier', 'normal');
-        pdf.text(formatIndianDate(cheque.chequeDate), 46.8, y + 5.2);
+        pdf.setTextColor(15, 23, 42);
+        pdf.text(formatIndianDate(cheque.chequeDate), dateCol.x + 1.8, y + 5.2);
 
         // Customer Name
+        const custMaxW = custCol.w - 3.5;
         pdf.setFont('helvetica', 'bold');
         pdf.setFontSize(7.3);
-        pdf.text(fitText(pdf, cheque.partyName, 43.5), 69.8, y + (cheque.invoiceRef ? 4 : 5.2));
+        pdf.text(
+          fitText(pdf, cheque.partyName, custMaxW),
+          custCol.x + 1.8,
+          y + (cheque.invoiceRef ? 4 : 5.2)
+        );
         if (cheque.invoiceRef) {
           pdf.setFont('courier', 'normal');
           pdf.setFontSize(6.6);
           pdf.setTextColor(100, 116, 139);
-          pdf.text(fitText(pdf, cheque.invoiceRef, 43.5), 69.8, y + 7.2);
+          pdf.text(fitText(pdf, cheque.invoiceRef, custMaxW), custCol.x + 1.8, y + 7.2);
         }
 
         // Amount (Rs.)
         pdf.setFont('courier', 'bold');
         pdf.setFontSize(7.6);
         pdf.setTextColor(15, 23, 42);
-        pdf.text(formatINR(cheque.amount, false), 145, y + 5.2, {
+        pdf.text(formatINR(cheque.amount, false), amountCol.x + amountCol.w - 2, y + 5.2, {
           align: 'right',
         });
 
@@ -425,7 +452,7 @@ export function generateReturnAcknowledgementPDF(params: {
         pdf.setFont('helvetica', 'bold');
         pdf.setFontSize(7);
         pdf.setTextColor(153, 27, 27);
-        pdf.text(reasonLines, 148.8, y + 4.1);
+        pdf.text(reasonLines, reasonCol.x + 1.8, y + 4.1);
 
         y += rowH;
       }
@@ -451,26 +478,26 @@ export function generateReturnAcknowledgementPDF(params: {
         pdf.setDrawColor(15, 23, 42);
         pdf.setLineWidth(0.4);
         pdf.rect(LEFT, y, WIDTH, gtH, 'FD');
-        pdf.line(115, y, 115, y + gtH);
-        pdf.line(147, y, 147, y + gtH);
+        pdf.line(amountCol.x, y, amountCol.x, y + gtH);
+        pdf.line(reasonCol.x, y, reasonCol.x, y + gtH);
 
         pdf.setFont('helvetica', 'bold');
         pdf.setFontSize(7.8);
         pdf.setTextColor(15, 23, 42);
         pdf.text(
           `TOTAL RETURNED CHEQUES (${docItem.cheques.length}):`,
-          113,
+          amountCol.x - 2,
           y + 5.2,
           { align: 'right' }
         );
         pdf.setFont('courier', 'bold');
-        pdf.text(`Rs. ${formatINR(grandTotal, false)}`, 145, y + 5.2, {
+        pdf.text(`Rs. ${formatINR(grandTotal, false)}`, amountCol.x + amountCol.w - 2, y + 5.2, {
           align: 'right',
         });
         pdf.setFont('helvetica', 'normal');
         pdf.setFontSize(7);
         pdf.setTextColor(71, 85, 105);
-        pdf.text('Collect with Return Memo(s)', 148.8, y + 5.2);
+        pdf.text('Collect with Return Memo(s)', reasonCol.x + 1.8, y + 5.2);
         y += gtH + 3;
 
         // Amount in words
@@ -531,7 +558,8 @@ export function generateReturnAcknowledgementPDF(params: {
   }
 
   const safeLabel = asciiSafe(scopeLabel).replace(/[^A-Za-z0-9_-]/g, '-');
-  const filename = `ClearLedger_Return_Acknowledgement_${safeLabel}.pdf`;
+  const chqSuffix = includeChequeNumber ? '' : '_WithoutChqNo';
+  const filename = `ClearLedger_Return_Acknowledgement_${safeLabel}${chqSuffix}.pdf`;
   const blob = pdf.output('blob');
   const blobUrl = URL.createObjectURL(blob);
 

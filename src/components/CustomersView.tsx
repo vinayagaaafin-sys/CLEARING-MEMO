@@ -65,6 +65,7 @@ import {
 import { generateCustomerStatementPdf } from '../utils/pdfCustomerStatementGenerator';
 import { ActivityTimeline } from './ActivityTimeline';
 import { DocumentPreviewModal } from './DocumentPreviewModal';
+import { IncludeChequeNumberToggle } from './IncludeChequeNumberToggle';
 import { StatusTag } from './StatusTag';
 import { WhatsAppShareModal } from './WhatsAppShareModal';
 
@@ -100,6 +101,15 @@ interface CustomersViewProps {
     recipientPhone: string;
     channel: 'WhatsApp Web' | 'Direct File Share' | 'Copy Link';
   }) => void;
+  onClearFirstDueFlag?: (customerKey: string) => void;
+  onLogPdfExport?: (details: {
+    documentType: string;
+    exportChannel: 'PDF_DOWNLOADED' | 'PRINTED';
+    includeChequeNumber: boolean;
+    filename?: string;
+    customerName?: string;
+    itemCount?: number;
+  }) => void;
 }
 
 export function CustomersView({
@@ -113,6 +123,8 @@ export function CustomersView({
   onUploadDocuments,
   onDeleteDocument,
   onRecordDocumentShare,
+  onClearFirstDueFlag,
+  onLogPdfExport,
 }: CustomersViewProps) {
   const customers = useMemo(() => buildCustomerDirectory(company), [company]);
   const batchMap = useMemo(
@@ -168,7 +180,8 @@ export function CustomersView({
     null
   );
 
-  // Modals
+  // Modals & PDF options
+  const [includeChequeNumberPdf, setIncludeChequeNumberPdf] = useState(true);
   const [previewDoc, setPreviewDoc] = useState<CustomerDocument | null>(null);
   const [shareDocs, setShareDocs] = useState<CustomerDocument[] | null>(null);
 
@@ -233,9 +246,19 @@ export function CustomersView({
   }, [customers, directorySearch, directoryFilter]);
 
   const handleDownloadCustomerPdf = (customer: CustomerSummaryItem) => {
-    const { filename } = generateCustomerStatementPdf(company, customer);
+    const { filename } = generateCustomerStatementPdf(company, customer, {
+      includeChequeNumber: includeChequeNumberPdf,
+    });
+    onLogPdfExport?.({
+      documentType: 'Customer Statement PDF',
+      exportChannel: 'PDF_DOWNLOADED',
+      includeChequeNumber: includeChequeNumberPdf,
+      filename,
+      customerName: customer.profile.partyName,
+      itemCount: customer.cheques.length,
+    });
     setActionNotice(
-      `Downloaded PDF statement "${filename}" for ${customer.profile.partyName}.`
+      `Downloaded PDF statement "${filename}" (${includeChequeNumberPdf ? 'With CHQ No' : 'Without CHQ No'}) for ${customer.profile.partyName}.`
     );
   };
 
@@ -466,7 +489,13 @@ export function CustomersView({
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5">
+        <div className="flex flex-wrap items-center gap-3">
+          <IncludeChequeNumberToggle
+            value={includeChequeNumberPdf}
+            onChange={setIncludeChequeNumberPdf}
+            compact
+            label="PDF Cheque Numbers:"
+          />
           <span
             className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-[11px] font-medium border ${
               currentUserRole === 'Admin'
@@ -569,6 +598,11 @@ export function CustomersView({
                       <div className="flex items-start justify-between gap-2">
                         <div className="font-semibold text-xs leading-snug">
                           {item.profile.partyName}
+                          {item.profile.firstDueBounceFlagged && (
+                            <span className="ml-1.5 inline-block px-1.5 py-0.5 rounded bg-[#DC2626] text-white text-[9px] font-bold align-middle">
+                              1ST DUE BOUNCED
+                            </span>
+                          )}
                         </div>
                         {item.documents.length > 0 && (
                           <span
@@ -834,6 +868,12 @@ export function CustomersView({
                           <span className="font-mono-num text-xs font-semibold px-2 py-0.5 rounded bg-[#F4F7FA] border border-[#D9E2EC] text-[#176B87]">
                             {activeCustomer.profile.customerCode}
                           </span>
+                          {activeCustomer.profile.firstDueBounceFlagged && (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#DC2626]/10 border border-[#DC2626]/30 text-[11px] font-bold text-[#DC2626]">
+                              <AlertTriangle className="w-3 h-3" aria-hidden="true" />
+                              <span>1ST DUE BOUNCED</span>
+                            </span>
+                          )}
                         </div>
                         <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-[#627D98]">
                           <span className="inline-flex items-center gap-1.5 font-mono-num">
@@ -893,6 +933,29 @@ export function CustomersView({
                           <Edit3 className="w-3.5 h-3.5 text-[#176B87]" aria-hidden="true" />
                           <span>Edit Contact / Mobile</span>
                         </button>
+                        {activeCustomer.profile.firstDueBounceFlagged &&
+                          onClearFirstDueFlag && (
+                            <button
+                              type="button"
+                              disabled={currentUserRole !== 'Admin'}
+                              onClick={() => {
+                                onClearFirstDueFlag(activeCustomer.customerKey);
+                                setActionNotice(
+                                  `1st-Due Bounce Risk flag cleared for ${activeCustomer.profile.partyName}.`
+                                );
+                                setTimeout(() => setActionNotice(null), 3500);
+                              }}
+                              title={
+                                currentUserRole === 'Admin'
+                                  ? 'Clear 1st-Due Bounce Risk Flag'
+                                  : 'Admin role required to clear 1st-Due Bounce flag'
+                              }
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-[#DC2626] bg-[#DC2626]/10 border border-[#DC2626]/30 rounded-md hover:bg-[#DC2626]/15 disabled:opacity-50 disabled:cursor-not-allowed transition-colors whitespace-nowrap"
+                            >
+                              <ShieldAlert className="w-3.5 h-3.5" aria-hidden="true" />
+                              <span>Clear 1st-Due Flag</span>
+                            </button>
+                          )}
                       </div>
                     </div>
 

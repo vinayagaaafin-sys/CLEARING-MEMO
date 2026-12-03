@@ -1,206 +1,213 @@
 import React, { useMemo, useState } from 'react';
 import {
-  AlertTriangle,
   ArrowRight,
   CalendarClock,
   CheckCircle2,
-  FileImage,
-  Send,
-  X,
+  Landmark,
+  Lock,
+  PauseCircle,
+  Printer,
+  Unlock,
 } from 'lucide-react';
-import { getDocumentBlob } from '../services/documentBlobStore';
 import {
-  BankHoliday,
+  ChequeEntry,
+  ClearingBatch,
   CompanyBankAccount,
   CustomerChequeSchedule,
-  ScheduleScanDocument,
-  ScheduledChequeItem,
 } from '../types/treasury';
+import { addDaysIso, toIsoDate } from '../utils/bankHolidays';
 import {
-  addDaysIso,
-  isBankHolidayDate,
-  toIsoDate,
-} from '../utils/bankHolidays';
-import { formatIndianDate, formatINR } from '../utils/indianCurrency';
+  formatIndianDate,
+  formatIndianShort,
+  formatINR,
+} from '../utils/indianCurrency';
 
-export type DepositQuickFilter = 'today' | 'tomorrow' | 'next7' | 'overdue' | 'custom';
-
-export interface SendToClearingSelection {
-  scheduleId: string;
-  scheduledChequeId: string;
-}
+export type BatchDateFilter = 'today' | 'tomorrow' | 'upcoming' | 'custom';
 
 interface DailyDepositScheduleWidgetProps {
-  schedules: CustomerChequeSchedule[];
+  batches: ClearingBatch[];
+  cheques: ChequeEntry[];
   bankAccounts: CompanyBankAccount[];
-  holidays: BankHoliday[];
-  onSendToClearingBatch: (
-    selections: SendToClearingSelection[],
-    depositDate: string,
-    companyBankAccountId: string
-  ) => void;
+  schedules?: CustomerChequeSchedule[];
+  activeBatchId?: string;
+  onSelectBatch: (batchId: string) => void;
+  onNavigatePrintMemo?: () => void;
   onNavigateSchedules?: () => void;
-  compactHeader?: boolean;
 }
 
-interface DueChequeRow {
-  schedule: CustomerChequeSchedule;
-  cheque: ScheduledChequeItem;
-  primaryScan?: ScheduleScanDocument;
-  holidayWarning?: string;
+interface BatchGroupSummary {
+  batch: ClearingBatch;
+  bankAccount?: CompanyBankAccount;
+  chequeCount: number;
+  totalAmount: number;
+  draftCount: number;
+  submittedCount: number;
+  clearedCount: number;
+  returnedCount: number;
+  isAutoScheduled: boolean;
 }
 
 export function DailyDepositScheduleWidget({
-  schedules,
+  batches,
+  cheques,
   bankAccounts,
-  holidays,
-  onSendToClearingBatch,
+  schedules = [],
+  activeBatchId,
+  onSelectBatch,
+  onNavigatePrintMemo,
   onNavigateSchedules,
 }: DailyDepositScheduleWidgetProps) {
   const todayIso = toIsoDate(new Date());
   const tomorrowIso = addDaysIso(todayIso, 1);
-  const next7EndIso = addDaysIso(todayIso, 7);
 
-  const [filterTab, setFilterTab] = useState<DepositQuickFilter>('today');
+  const [filterTab, setFilterTab] = useState<BatchDateFilter>('today');
   const [selectedDate, setSelectedDate] = useState<string>(todayIso);
-  const [selectedKeys, setSelectedKeys] = useState<string[]>([]);
-  const [targetBankId, setTargetBankId] = useState<string>(
-    bankAccounts.find((b) => b.isDefault)?.id || bankAccounts[0]?.id || ''
-  );
-  const [sentNotice, setSentNotice] = useState<string | null>(null);
-  const [lightboxScan, setLightboxScan] = useState<{
-    doc: ScheduleScanDocument;
-    url: string;
-  } | null>(null);
 
-  const allScheduledRows: DueChequeRow[] = useMemo(() => {
-    const rows: DueChequeRow[] = [];
+  const bankById = useMemo(
+    () => new Map(bankAccounts.map((b) => [b.id, b])),
+    [bankAccounts]
+  );
+
+  // Aggregate cheques per batch once in O(N) so 1,000+ cheques render instantaneously
+  const batchStatsMap = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        count: number;
+        amount: number;
+        draftCount: number;
+        submittedCount: number;
+        clearedCount: number;
+        returnedCount: number;
+        hasScheduled: boolean;
+      }
+    >();
+    for (const c of cheques) {
+      const cur = map.get(c.batchId) || {
+        count: 0,
+        amount: 0,
+        draftCount: 0,
+        submittedCount: 0,
+        clearedCount: 0,
+        returnedCount: 0,
+        hasScheduled: false,
+      };
+      cur.count += 1;
+      cur.amount += Number(c.amount) || 0;
+      if (c.status === 'Draft') cur.draftCount += 1;
+      else if (c.status === 'Submitted to Bank') cur.submittedCount += 1;
+      else if (
+        c.status === 'Cleared' ||
+        c.status === 'Settled / Recovered' ||
+        c.status === 'RECEIVED_VIA_NETBANKING'
+      ) {
+        cur.clearedCount += 1;
+      } else if (c.status === 'Returned / Bounced') {
+        cur.returnedCount += 1;
+      }
+      if (c.scheduleId) cur.hasScheduled = true;
+      map.set(c.batchId, cur);
+    }
+    return map;
+  }, [cheques]);
+
+  const { onHoldTodayCount, onHoldTotalCount } = useMemo(() => {
+    let todayHold = 0;
+    let totalHold = 0;
     for (const sch of schedules) {
-      const primaryScan = sch.scannedDocuments?.[0];
-      for (const chq of sch.cheques || []) {
-        if (chq.status !== 'Scheduled') continue;
-        const holCheck = isBankHolidayDate(chq.effectiveDate, holidays);
-        rows.push({
-          schedule: sch,
-          cheque: chq,
-          primaryScan,
-          holidayWarning: holCheck.isHoliday
-            ? `Bank Leave: ${holCheck.reason}`
-            : undefined,
-        });
+      for (const item of sch.cheques || []) {
+        if (item.status === 'ON_HOLD_NETBANKING') {
+          totalHold += 1;
+          if (item.effectiveDate === todayIso) {
+            todayHold += 1;
+          }
+        }
       }
     }
-    return rows.sort((a, b) =>
-      a.cheque.effectiveDate.localeCompare(b.cheque.effectiveDate)
-    );
-  }, [schedules, holidays]);
+    return { onHoldTodayCount: todayHold, onHoldTotalCount: totalHold };
+  }, [schedules, todayIso]);
 
   const counts = useMemo(() => {
     let today = 0;
     let tomorrow = 0;
-    let next7 = 0;
-    let overdue = 0;
-    for (const r of allScheduledRows) {
-      const d = r.cheque.effectiveDate;
-      if (d === todayIso) today += 1;
-      if (d === tomorrowIso) tomorrow += 1;
-      if (d >= todayIso && d <= next7EndIso) next7 += 1;
-      if (d < todayIso) overdue += 1;
+    let upcoming = 0;
+    for (const b of batches) {
+      const stats = batchStatsMap.get(b.id);
+      if (!stats || stats.count === 0) continue;
+      if (b.depositDate === todayIso) today += 1;
+      if (b.depositDate === tomorrowIso) tomorrow += 1;
+      if (b.depositDate >= todayIso && !b.isLocked) upcoming += 1;
     }
-    return { today, tomorrow, next7, overdue };
-  }, [allScheduledRows, todayIso, tomorrowIso, next7EndIso]);
+    return { today, tomorrow, upcoming };
+  }, [batches, batchStatsMap, todayIso, tomorrowIso]);
 
-  const filteredRows = useMemo(() => {
-    return allScheduledRows.filter((r) => {
-      const d = r.cheque.effectiveDate;
-      if (filterTab === 'today') return d === todayIso;
-      if (filterTab === 'tomorrow') return d === tomorrowIso;
-      if (filterTab === 'next7') return d >= todayIso && d <= next7EndIso;
-      if (filterTab === 'overdue') return d < todayIso;
-      return d === selectedDate;
+  const visibleBatches: BatchGroupSummary[] = useMemo(() => {
+    const filtered = batches
+      .map((batch): BatchGroupSummary | null => {
+        const stats = batchStatsMap.get(batch.id);
+        const count = stats?.count || 0;
+        const matchesTab =
+          filterTab === 'today'
+            ? batch.depositDate === todayIso
+            : filterTab === 'tomorrow'
+            ? batch.depositDate === tomorrowIso
+            : filterTab === 'upcoming'
+            ? batch.depositDate >= todayIso && !batch.isLocked && count > 0
+            : batch.depositDate === selectedDate;
+
+        if (!matchesTab) return null;
+        if (count === 0 && batches.length > 1) return null;
+
+        return {
+          batch,
+          bankAccount: bankById.get(batch.companyBankAccountId),
+          chequeCount: count,
+          totalAmount: stats?.amount || 0,
+          draftCount: stats?.draftCount || 0,
+          submittedCount: stats?.submittedCount || 0,
+          clearedCount: stats?.clearedCount || 0,
+          returnedCount: stats?.returnedCount || 0,
+          isAutoScheduled: Boolean(stats?.hasScheduled),
+        };
+      })
+      .filter((x): x is BatchGroupSummary => Boolean(x));
+
+    filtered.sort((a, b) => {
+      const dateCmp = a.batch.depositDate.localeCompare(b.batch.depositDate);
+      if (dateCmp !== 0) return dateCmp;
+      const bankA = a.bankAccount?.bankName || '';
+      const bankB = b.bankAccount?.bankName || '';
+      return bankA.localeCompare(bankB);
     });
+
+    return filtered;
   }, [
-    allScheduledRows,
+    batches,
+    batchStatsMap,
     filterTab,
     selectedDate,
     todayIso,
     tomorrowIso,
-    next7EndIso,
+    bankById,
   ]);
 
-  const filteredTotalAmount = useMemo(
-    () => filteredRows.reduce((sum, r) => sum + (r.cheque.amount || 0), 0),
-    [filteredRows]
-  );
-
-  const rowKey = (r: DueChequeRow) => `${r.schedule.id}::${r.cheque.id}`;
-
-  const allSelected =
-    filteredRows.length > 0 &&
-    filteredRows.every((r) => selectedKeys.includes(rowKey(r)));
-
-  const toggleSelectAll = () => {
-    if (allSelected) {
-      setSelectedKeys([]);
-    } else {
-      setSelectedKeys(filteredRows.map(rowKey));
+  const summaryTotals = useMemo(() => {
+    let totalCheques = 0;
+    let totalAmount = 0;
+    for (const g of visibleBatches) {
+      totalCheques += g.chequeCount;
+      totalAmount += g.totalAmount;
     }
-  };
-
-  const toggleOne = (key: string) => {
-    setSelectedKeys((prev) =>
-      prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key]
-    );
-  };
-
-  const handleSendRows = (rowsToSend: DueChequeRow[]) => {
-    if (rowsToSend.length === 0) return;
-    const depositDate =
-      filterTab === 'tomorrow'
-        ? tomorrowIso
-        : filterTab === 'custom'
-        ? selectedDate
-        : todayIso;
-    const effectiveBankId =
-      targetBankId ||
-      rowsToSend[0].schedule.companyBankAccountId ||
-      bankAccounts[0]?.id ||
-      '';
-
-    onSendToClearingBatch(
-      rowsToSend.map((r) => ({
-        scheduleId: r.schedule.id,
-        scheduledChequeId: r.cheque.id,
-      })),
-      depositDate,
-      effectiveBankId
-    );
-
-    const sentSet = new Set(rowsToSend.map(rowKey));
-    setSelectedKeys((prev) => prev.filter((k) => !sentSet.has(k)));
-    setSentNotice(
-      `Moved ${rowsToSend.length} scheduled cheque${rowsToSend.length === 1 ? '' : 's'} into Clearing Batch for ${formatIndianDate(depositDate)}.`
-    );
-    setTimeout(() => setSentNotice(null), 6000);
-  };
-
-  const handlePreviewThumbnail = async (doc: ScheduleScanDocument) => {
-    const blob = await getDocumentBlob(doc.id);
-    if (blob) {
-      const url = URL.createObjectURL(blob);
-      setLightboxScan({ doc, url });
-    } else if (doc.thumbnailDataUrl) {
-      setLightboxScan({ doc, url: doc.thumbnailDataUrl });
-    }
-  };
-
-  const selectedRows = filteredRows.filter((r) =>
-    selectedKeys.includes(rowKey(r))
-  );
+    return {
+      batchCount: visibleBatches.length,
+      totalCheques,
+      totalAmount,
+    };
+  }, [visibleBatches]);
 
   return (
     <section
-      aria-label="Today's Deposit Schedule"
+      aria-label="Today's Auto-Ready Bank Batches"
       className="bg-white border border-[#D9E2EC] rounded-lg overflow-hidden shadow-xs"
     >
       <div className="px-5 py-4 border-b border-[#D9E2EC] bg-[#F4F7FA] flex flex-col xl:flex-row xl:items-center justify-between gap-4">
@@ -211,34 +218,49 @@ export function DailyDepositScheduleWidget({
           <div>
             <div className="flex flex-wrap items-center gap-2">
               <h2 className="text-sm font-semibold text-[#102A43]">
-                Today&apos;s Cheques to Deposit (Scheduled PDC / EMI Queue)
+                Today&apos;s Auto-Ready Bank Batches
               </h2>
-              {counts.overdue > 0 && (
-                <span className="text-[11px] font-semibold text-[#DC2626] font-mono-num">
-                  · {counts.overdue} Overdue
+              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-semibold rounded bg-[#14B8A6]/15 text-[#0F766E] border border-[#14B8A6]/30">
+                <CheckCircle2 className="w-3 h-3" aria-hidden="true" />
+                <span>Auto-Batched from PDC Schedules</span>
+              </span>
+              {onHoldTotalCount > 0 && (
+                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-semibold rounded bg-[#F59E0B]/10 text-[#B45309] border border-[#F59E0B]/30 font-mono-num">
+                  <PauseCircle className="w-3 h-3" aria-hidden="true" />
+                  <span>
+                    {onHoldTodayCount > 0
+                      ? `${onHoldTodayCount} Held Today (${onHoldTotalCount} Total NB Hold)`
+                      : `${onHoldTotalCount} On Net Banking Hold`}
+                  </span>
                 </span>
               )}
             </div>
             <p className="text-xs text-[#627D98] mt-0.5">
-              Auto-filtered by working bank deposit date ({filteredRows.length} due ·{' '}
+              Scheduled PDCs are auto-inserted into holiday-adjusted Draft batches per Bank Account (
               <strong className="font-mono-num text-[#102A43]">
-                {formatINR(filteredTotalAmount)}
+                {summaryTotals.batchCount}
+              </strong>{' '}
+              bank batch{summaryTotals.batchCount === 1 ? '' : 'es'} ·{' '}
+              <strong className="font-mono-num text-[#102A43]">
+                {summaryTotals.totalCheques}
+              </strong>{' '}
+              cheques ·{' '}
+              <strong className="font-mono-num text-[#102A43]">
+                {formatINR(summaryTotals.totalAmount)}
               </strong>
-              ). Send due cheques straight into a Clearing Batch.
+              ). Defer or Hold any cheque directly in the ledger below before Lock.
             </p>
           </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5 shrink-0">
-          {/* Quick Tabs */}
           <div className="inline-flex p-0.5 bg-white border border-[#D9E2EC] rounded-md">
             {(
               [
                 { id: 'today', label: `Today (${counts.today})` },
                 { id: 'tomorrow', label: `Tomorrow (${counts.tomorrow})` },
-                { id: 'next7', label: `Next 7 Days (${counts.next7})` },
-                { id: 'overdue', label: `Overdue / Missed (${counts.overdue})` },
-              ] as { id: DepositQuickFilter; label: string }[]
+                { id: 'upcoming', label: `All Open Drafts (${counts.upcoming})` },
+              ] as { id: BatchDateFilter; label: string }[]
             ).map((tab) => (
               <button
                 key={tab.id}
@@ -247,13 +269,10 @@ export function DailyDepositScheduleWidget({
                   setFilterTab(tab.id);
                   if (tab.id === 'today') setSelectedDate(todayIso);
                   if (tab.id === 'tomorrow') setSelectedDate(tomorrowIso);
-                  setSelectedKeys([]);
                 }}
                 className={`px-2.5 py-1.5 text-xs rounded transition-colors whitespace-nowrap shrink-0 ${
                   filterTab === tab.id
                     ? 'bg-[#102A43] text-white font-semibold shadow-2xs'
-                    : tab.id === 'overdue' && counts.overdue > 0
-                    ? 'font-medium text-[#DC2626] hover:bg-[#DC2626]/5'
                     : 'font-medium text-[#627D98] hover:text-[#102A43]'
                 }`}
               >
@@ -262,10 +281,9 @@ export function DailyDepositScheduleWidget({
             ))}
           </div>
 
-          {/* Date Picker */}
           <input
             type="date"
-            aria-label="Filter scheduled cheques by deposit date"
+            aria-label="Inspect auto-ready bank batches for deposit date"
             value={selectedDate}
             onChange={(e) => {
               const val = e.target.value;
@@ -273,7 +291,6 @@ export function DailyDepositScheduleWidget({
               if (val === todayIso) setFilterTab('today');
               else if (val === tomorrowIso) setFilterTab('tomorrow');
               else setFilterTab('custom');
-              setSelectedKeys([]);
             }}
             className="px-2.5 py-1.5 text-xs font-mono-num border border-[#D9E2EC] rounded-md bg-white text-[#243B53] focus:outline-none focus:ring-2 focus:ring-[#14B8A6]/30 focus:border-[#176B87]"
           />
@@ -284,254 +301,145 @@ export function DailyDepositScheduleWidget({
               onClick={onNavigateSchedules}
               className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-[#243B53] bg-white border border-[#D9E2EC] rounded-md hover:bg-[#F4F7FA] whitespace-nowrap shrink-0 transition-colors"
             >
-              <span>Manage Schedules</span>
+              <span>Customer PDC Schedules</span>
               <ArrowRight className="w-3.5 h-3.5 text-[#176B87]" aria-hidden="true" />
             </button>
           )}
         </div>
       </div>
 
-      {sentNotice && (
-        <div
-          role="status"
-          className="px-5 py-2.5 bg-[#16A34A]/10 border-b border-[#16A34A]/30 text-xs text-[#102A43] flex items-center justify-between gap-2"
-        >
-          <div className="flex items-center gap-2">
-            <CheckCircle2 className="w-4 h-4 text-[#16A34A] shrink-0" />
-            <span>{sentNotice}</span>
-          </div>
-          <button
-            type="button"
-            onClick={() => setSentNotice(null)}
-            className="p-0.5 text-[#16A34A] hover:text-[#102A43]"
-          >
-            <X className="w-3.5 h-3.5" />
-          </button>
-        </div>
-      )}
-
-      {/* Bulk Action Strip when items exist */}
-      {filteredRows.length > 0 && (
-        <div className="px-5 py-2.5 border-b border-[#D9E2EC] bg-white flex flex-wrap items-center justify-between gap-3 text-xs">
-          <div className="flex flex-wrap items-center gap-3">
-            <span className="text-[#627D98]">
-              Deposit Bank Account:
-            </span>
-            {bankAccounts.length > 0 ? (
-              <select
-                value={targetBankId}
-                onChange={(e) => setTargetBankId(e.target.value)}
-                className="px-2.5 py-1 text-xs border border-[#D9E2EC] rounded-md bg-white text-[#243B53] focus:outline-none focus:ring-2 focus:ring-[#14B8A6]/30 focus:border-[#176B87]"
-              >
-                {bankAccounts.map((acc) => (
-                  <option key={acc.id} value={acc.id}>
-                    {acc.bankName} ({acc.accountNumber})
-                  </option>
-                ))}
-              </select>
-            ) : (
-              <span className="text-[#B45309] font-medium">
-                No company bank account configured yet (will create batch with default placeholder)
-              </span>
-            )}
-          </div>
-
-          <button
-            type="button"
-            disabled={selectedRows.length === 0}
-            onClick={() => handleSendRows(selectedRows)}
-            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-[#102A43] bg-[#14B8A6] rounded-md hover:bg-[#0D9488] disabled:opacity-45 transition-colors whitespace-nowrap shrink-0"
-          >
-            <Send className="w-3.5 h-3.5" aria-hidden="true" />
-            <span>
-              Send Selected to Clearing Batch
-              {selectedRows.length > 0 ? ` (${selectedRows.length})` : ''}
-            </span>
-          </button>
-        </div>
-      )}
-
-      {/* Due Cheques Table */}
-      {filteredRows.length === 0 ? (
-        <div className="py-8 px-5 text-center space-y-1">
+      {/* Grouped Bank-Wise Batch Cards */}
+      {visibleBatches.length === 0 ? (
+        <div className="py-7 px-5 text-center space-y-1.5">
           <p className="text-xs font-medium text-[#243B53]">
-            No scheduled PDC/EMI cheques due for deposit in this date view.
+            No clearing batches scheduled for{' '}
+            {filterTab === 'upcoming'
+              ? 'upcoming working dates'
+              : formatIndianDate(
+                  filterTab === 'tomorrow'
+                    ? tomorrowIso
+                    : filterTab === 'today'
+                    ? todayIso
+                    : selectedDate
+                )}
+            .
           </p>
           <p className="text-[11px] text-[#627D98]">
-            {allScheduledRows.length > 0
-              ? `You have ${allScheduledRows.length} upcoming scheduled cheque(s). Switch to Next 7 Days or pick a date above.`
-              : 'Add a Customer Cheque Schedule with auto-generated or manual PDC dates to see daily deposit queues here.'}
+            Create a Customer PDC Schedule (auto-assigns every installment to its bank Draft batch) or switch to &ldquo;All Open Drafts&rdquo; above.
           </p>
         </div>
       ) : (
-        <div className="overflow-x-auto">
-          <table className="w-full text-left border-collapse">
-            <thead>
-              <tr className="border-b border-[#D9E2EC] bg-[#F4F7FA] text-[11px] font-semibold text-[#627D98]">
-                <th className="py-2.5 pl-5 pr-2 w-9">
-                  <input
-                    type="checkbox"
-                    checked={allSelected}
-                    onChange={toggleSelectAll}
-                    aria-label="Select all due cheques"
-                    className="rounded border-[#D9E2EC] text-[#14B8A6] accent-[#14B8A6] focus:ring-[#14B8A6]"
-                  />
-                </th>
-                <th className="py-2.5 px-3">Deposit Date</th>
-                <th className="py-2.5 px-3">Customer / Party</th>
-                <th className="py-2.5 px-3">Loan / Ref No</th>
-                <th className="py-2.5 px-3">Cheque #</th>
-                <th className="py-2.5 px-3">Drawee Bank</th>
-                <th className="py-2.5 px-3 text-right">Amount (₹)</th>
-                <th className="py-2.5 px-3 text-center">Scan</th>
-                <th className="py-2.5 pl-3 pr-5 text-right">Action</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-[#D9E2EC] text-xs">
-              {filteredRows.map((row) => {
-                const key = rowKey(row);
-                const checked = selectedKeys.includes(key);
-                const wasShifted =
-                  row.cheque.effectiveDate !== row.cheque.originalDate;
-                return (
-                  <tr
-                    key={key}
-                    className="hover:bg-[#F4F7FA]/80 transition-colors"
-                  >
-                    <td className="py-2.5 pl-5 pr-2">
-                      <input
-                        type="checkbox"
-                        checked={checked}
-                        onChange={() => toggleOne(key)}
-                        aria-label={`Select cheque ${row.cheque.chequeNumber}`}
-                        className="rounded border-[#D9E2EC] text-[#14B8A6] accent-[#14B8A6] focus:ring-[#14B8A6]"
-                      />
-                    </td>
-                    <td className="py-2.5 px-3 whitespace-nowrap">
-                      <div className="font-mono-num font-semibold text-[#102A43]">
-                        {formatIndianDate(row.cheque.effectiveDate)}
-                      </div>
-                      {wasShifted && row.cheque.shiftReason && (
-                        <div className="text-[10px] font-medium text-[#B45309]">
-                          {row.cheque.shiftReason}
-                        </div>
-                      )}
-                      {row.holidayWarning && (
-                        <div className="text-[10px] font-medium text-[#DC2626] inline-flex items-center gap-1">
-                          <AlertTriangle className="w-3 h-3" />
-                          <span>{row.holidayWarning}</span>
-                        </div>
-                      )}
-                    </td>
-                    <td className="py-2.5 px-3 font-medium text-[#102A43]">
-                      {row.schedule.customerName}
-                    </td>
-                    <td className="py-2.5 px-3 font-mono-num text-[#243B53]">
-                      {row.schedule.loanRefNo || '—'}
-                    </td>
-                    <td className="py-2.5 px-3 font-mono-num font-bold text-[#102A43]">
-                      {row.cheque.chequeNumber}
-                    </td>
-                    <td className="py-2.5 px-3 text-[#243B53]">
-                      <div>{row.schedule.draweeBank || '—'}</div>
-                      {row.schedule.draweeBranch && (
-                        <div className="text-[10px] text-[#627D98]">
-                          {row.schedule.draweeBranch}
-                        </div>
-                      )}
-                    </td>
-                    <td className="py-2.5 px-3 text-right font-mono-num font-semibold text-[#102A43] whitespace-nowrap">
-                      {formatINR(row.cheque.amount)}
-                    </td>
-                    <td className="py-2.5 px-3 text-center">
-                      {row.primaryScan?.thumbnailDataUrl ? (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            void handlePreviewThumbnail(row.primaryScan!)
-                          }
-                          title={`View attached scan: ${row.primaryScan.fileName}`}
-                          className="inline-block border border-[#D9E2EC] rounded overflow-hidden hover:border-[#14B8A6] transition-colors"
-                        >
-                          <img
-                            src={row.primaryScan.thumbnailDataUrl}
-                            alt={row.primaryScan.fileName}
-                            className="w-10 h-7 object-cover block"
-                          />
-                        </button>
-                      ) : row.primaryScan ? (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            void handlePreviewThumbnail(row.primaryScan!)
-                          }
-                          className="inline-flex items-center gap-1 text-[11px] font-medium text-[#176B87] hover:text-[#102A43]"
-                        >
-                          <FileImage className="w-3.5 h-3.5" />
-                          <span>PDF</span>
-                        </button>
-                      ) : (
-                        <span className="text-[#627D98]">—</span>
-                      )}
-                    </td>
-                    <td className="py-2.5 pl-3 pr-5 text-right whitespace-nowrap">
-                      <button
-                        type="button"
-                        onClick={() => handleSendRows([row])}
-                        className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-[#102A43] bg-[#14B8A6] rounded hover:bg-[#0D9488] transition-colors whitespace-nowrap"
-                      >
-                        <Send className="w-3 h-3" aria-hidden="true" />
-                        <span>Send to Clearing Batch</span>
-                      </button>
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
-      )}
-
-      {/* Read-only Scan Lightbox */}
-      {lightboxScan && (
-        <div
-          className="fixed inset-0 z-50 bg-[#102A43]/75 flex items-center justify-center p-4"
-          role="dialog"
-          aria-modal="true"
-        >
-          <div className="bg-white border border-[#D9E2EC] rounded-lg max-w-2xl w-full overflow-hidden shadow-xl">
-            <div className="px-4 py-3 border-b border-[#D9E2EC] bg-[#F4F7FA] flex items-center justify-between gap-3">
-              <div className="text-xs font-semibold text-[#102A43] truncate">
-                {lightboxScan.doc.label || 'Attached Scan'} —{' '}
-                <span className="font-mono-num text-[#627D98]">
-                  {lightboxScan.doc.fileName}
-                </span>
-              </div>
-              <button
-                type="button"
-                onClick={() => setLightboxScan(null)}
-                className="p-1 text-[#627D98] hover:text-[#102A43]"
-                aria-label="Close preview"
+        <div className="p-4 grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3.5 bg-white">
+          {visibleBatches.map((item) => {
+            const { batch, bankAccount } = item;
+            const isActive = batch.id === activeBatchId;
+            return (
+              <div
+                key={batch.id}
+                className={`rounded-lg border p-4 transition-colors flex flex-col justify-between gap-3 ${
+                  isActive
+                    ? 'border-[#176B87] bg-[#176B87]/5'
+                    : 'border-[#D9E2EC] bg-[#F4F7FA]/50 hover:border-[#176B87]/50'
+                }`}
               >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-            <div className="bg-[#102A43] p-4 flex items-center justify-center max-h-[75vh] overflow-auto">
-              {lightboxScan.doc.mimeType === 'application/pdf' ? (
-                <iframe
-                  title={lightboxScan.doc.fileName}
-                  src={lightboxScan.url}
-                  className="w-full h-[65vh] bg-white rounded"
-                />
-              ) : (
-                <img
-                  src={lightboxScan.url}
-                  alt={lightboxScan.doc.fileName}
-                  className="max-h-[68vh] w-auto object-contain"
-                />
-              )}
-            </div>
-          </div>
+                <div className="space-y-2">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <div className="w-7 h-7 rounded bg-[#102A43] text-[#14B8A6] flex items-center justify-center shrink-0">
+                        <Landmark className="w-3.5 h-3.5" aria-hidden="true" />
+                      </div>
+                      <div className="min-w-0">
+                        <div className="text-xs font-semibold text-[#102A43] truncate">
+                          {bankAccount
+                            ? bankAccount.bankName
+                            : 'Primary Clearing Account'}
+                        </div>
+                        <div className="text-[11px] font-mono-num text-[#627D98] truncate">
+                          {bankAccount
+                            ? `${bankAccount.accountType} · A/c ${bankAccount.accountNumber}`
+                            : 'Default Deposit Account'}
+                        </div>
+                      </div>
+                    </div>
+
+                    <span
+                      className={`inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-semibold rounded border shrink-0 ${
+                        batch.isLocked
+                          ? 'bg-[#16A34A]/10 text-[#16A34A] border-[#16A34A]/30'
+                          : 'bg-white text-[#243B53] border-[#D9E2EC]'
+                      }`}
+                    >
+                      {batch.isLocked ? (
+                        <Lock className="w-2.5 h-2.5" aria-hidden="true" />
+                      ) : (
+                        <Unlock className="w-2.5 h-2.5 text-[#627D98]" aria-hidden="true" />
+                      )}
+                      <span>{batch.isLocked ? 'Locked' : batch.status || 'Draft'}</span>
+                    </span>
+                  </div>
+
+                  <div className="flex items-center justify-between text-[11px] pt-1 border-t border-[#D9E2EC]/70">
+                    <span className="font-mono-num font-semibold text-[#176B87]">
+                      {batch.batchRef}
+                    </span>
+                    <span className="font-mono-num text-[#627D98]">
+                      Deposit: {formatIndianDate(batch.depositDate)}
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2 pt-1">
+                    <div className="px-2.5 py-2 rounded bg-white border border-[#D9E2EC]">
+                      <div className="text-[10px] font-medium text-[#627D98]">
+                        Total Cheques
+                      </div>
+                      <div className="text-sm font-bold font-mono-num text-[#102A43]">
+                        {item.chequeCount} Chq{item.chequeCount === 1 ? '' : 's'}
+                      </div>
+                    </div>
+                    <div className="px-2.5 py-2 rounded bg-white border border-[#D9E2EC] text-right">
+                      <div className="text-[10px] font-medium text-[#627D98]">
+                        Batch Total Value
+                      </div>
+                      <div
+                        title={formatINR(item.totalAmount)}
+                        className="text-sm font-bold font-mono-num text-[#102A43]"
+                      >
+                        {formatIndianShort(item.totalAmount)}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-between gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => onSelectBatch(batch.id)}
+                    className={`flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded transition-colors ${
+                      isActive
+                        ? 'bg-[#102A43] text-white'
+                        : 'bg-white text-[#102A43] border border-[#D9E2EC] hover:bg-[#102A43] hover:text-white'
+                    }`}
+                  >
+                    <span>{isActive ? 'Inspecting Batch' : 'Open Batch'}</span>
+                  </button>
+                  {onNavigatePrintMemo && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onSelectBatch(batch.id);
+                        onNavigatePrintMemo();
+                      }}
+                      title={`Preview & Print Bank Deposit Memo for ${batch.batchRef}`}
+                      className="inline-flex items-center justify-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-[#102A43] bg-[#14B8A6] rounded hover:bg-[#0D9488] transition-colors shrink-0"
+                    >
+                      <Printer className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>Memo</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+            );
+          })}
         </div>
       )}
     </section>

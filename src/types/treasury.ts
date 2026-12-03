@@ -10,6 +10,7 @@ export type ChequeStatus =
   | 'Cleared'
   | 'Returned / Bounced'
   | 'Settled / Recovered'
+  | 'RECEIVED_VIA_NETBANKING'
   | 'Re-Deposited';
 
 export interface CompanyBankAccount {
@@ -39,6 +40,10 @@ export type DayBookEntrySource =
   | 'RETURNED_CHEQUE'
   | 'RETURN_CHARGE'
   | 'BANK_STATEMENT'
+  | 'BOUNCE_RECOVERY_NETBANKING'
+  | 'BOUNCE_RECOVERY_CASH'
+  | 'BOUNCE_PENALTY_RECOVERY'
+  | 'PDC_HOLD_NETBANKING'
   | 'MANUAL';
 
 export interface DayBookEntry {
@@ -72,6 +77,7 @@ export interface CorporateProfile {
   defaultMaker: string;
   defaultChecker: string;
   checkerPassword?: string;
+  maxPresentationsAllowed?: number;
   signatory1Name: string;
   signatory1Designation: string;
   signatory2Name: string;
@@ -125,13 +131,28 @@ export type RecoveryStatus =
   | 'Partially Recovered'
   | 'Recovered / Settled';
 
+export type RecoveryPaymentMode =
+  | 'NEFT'
+  | 'IMPS'
+  | 'RTGS'
+  | 'UPI'
+  | 'NEFT / RTGS / UPI'
+  | 'Cash'
+  | 'Replacement Cheque'
+  | 'Other';
+
 export interface RecoveryPaymentRecord {
   id: string;
-  mode: 'NEFT / RTGS / UPI' | 'Cash' | 'Replacement Cheque' | 'Other';
+  mode: RecoveryPaymentMode;
   refNumber: string;
+  receivingBankAccountId?: string;
   paymentDate: string;
   amount: number;
+  principalAmount?: number;
+  penaltyAmount?: number;
   bounceChargesCollected?: number;
+  dayBookPrincipalId?: string;
+  dayBookPenaltyId?: string;
   remarks?: string;
   recordedAt: string;
 }
@@ -151,9 +172,14 @@ export interface ChequeEntry {
   invoiceRef: string;
   amount: number; // In INR up to hundreds of crores
   status: ChequeStatus;
+  scheduleId?: string;
+  scheduleItemId?: string;
+  installmentNumber?: number;
+  hasBounceHistory?: boolean;
   bounceReason?: string;
   penaltyAmount?: number;
   bounceChargesCollected?: number;
+  penaltyRecoveredAmount?: number;
   bouncedDate?: string;
   returnUpdatedTimestamp?: string;
   lastAlertShownTime?: string;
@@ -167,7 +193,12 @@ export interface ChequeEntry {
   recoveryMode?: string;
   recoveryRef?: string;
   recoveryPayments?: RecoveryPaymentRecord[];
+  settledAt?: string;
+  settledViaMode?: string;
   presentationCount?: number;
+  maxPresentationsReached?: boolean;
+  rootChequeId?: string;
+  parentChequeId?: string;
   reDepositedFromChequeId?: string;
   reDepositedToBatchId?: string;
   reDepositedToBatchRef?: string;
@@ -204,6 +235,11 @@ export interface CustomerProfile {
   pan?: string;
   address?: string;
   notes?: string;
+  firstDueBounceFlagged?: boolean;
+  firstDueBounceFlaggedAt?: string;
+  firstDueBounceChequeId?: string;
+  firstDueRiskClearedAt?: string;
+  riskTier?: 'STANDARD' | 'ELEVATED_FIRST_DUE_BOUNCE' | 'HIGH_RISK';
   updatedAt: string;
 }
 
@@ -243,7 +279,10 @@ export type ScheduledChequeStatus =
   | 'Scheduled'
   | 'In Clearing'
   | 'Cleared'
-  | 'Returned / Bounced';
+  | 'Returned / Bounced'
+  | 'ON_HOLD_NETBANKING'
+  | 'RECEIVED_VIA_NETBANKING'
+  | 'CANCELLED_LEAF_RETURNED';
 
 export type ScheduleFrequency =
   | 'Weekly'
@@ -274,6 +313,22 @@ export interface ScheduledChequeItem {
   clearingBatchRef?: string;
   clearingChequeId?: string;
   sentToClearingAt?: string;
+  isFirstDueRiskFlagged?: boolean;
+  deferralCount?: number;
+  deferredFromDate?: string;
+  deferralReason?: string;
+  deferredBy?: string;
+  deferredAt?: string;
+  holdReason?: string;
+  holdExpectedPaymentDate?: string;
+  holdPlacedBy?: string;
+  holdPlacedAt?: string;
+  physicalLeafDisposition?: 'Returned to Customer' | 'Cancelled & Filed';
+  settlementUtr?: string;
+  settlementMode?: string;
+  settlementBankAccountId?: string;
+  settlementDate?: string;
+  settlementDayBookId?: string;
 }
 
 export interface ScheduleScanDocument {
@@ -316,6 +371,51 @@ export interface CustomerChequeSchedule {
   updatedAt: string;
 }
 
+export interface ReconciledStatementRecord {
+  id: string;
+  fileHash: string;
+  fileName: string;
+  companyBankAccountId: string;
+  statementStartDate?: string;
+  statementEndDate?: string;
+  openingBalance?: number;
+  closingBalance?: number;
+  uploadedAt: string;
+  uploadedBy: string;
+}
+
+export interface EodBankSnapshot {
+  accountId: string;
+  accountName: string;
+  accountNumber: string;
+  openingBalance: number;
+  depositedCount: number;
+  depositedAmount: number;
+  clearedCount: number;
+  clearedAmount: number;
+  returnedCount: number;
+  returnedAmount: number;
+  returnChargesAmount: number;
+  transferCount: number;
+  transferAmount: number;
+  systemClosingBalance: number;
+  statementClosingBalance?: number;
+  variance?: number;
+}
+
+export interface EodClosureRecord {
+  id: string;
+  eodDate: string;
+  dateFrom: string;
+  dateTo: string;
+  closedAt: string;
+  closedBy: string;
+  remarks?: string;
+  filteredTransactionCount: number;
+  filteredTotalAmount: number;
+  bankSnapshots: EodBankSnapshot[];
+}
+
 export interface CompanyWorkspace {
   id: string;
   profile: CorporateProfile;
@@ -329,6 +429,8 @@ export interface CompanyWorkspace {
   chequeSchedules?: CustomerChequeSchedule[];
   bankHolidays?: BankHoliday[];
   dayBookEntries?: DayBookEntry[];
+  reconciledStatements?: ReconciledStatementRecord[];
+  eodClosures?: EodClosureRecord[];
 }
 
 export type SystemAuditAction =
@@ -344,7 +446,10 @@ export type SystemAuditAction =
   | 'BANK_STATEMENT_UPLOADED'
   | 'RETURN_ACK_GENERATED'
   | 'RECOVERY_UPDATED'
+  | 'BOUNCE_SETTLED_VIA_NETBANKING'
   | 'CHEQUE_REDEPOSITED'
+  | 'FIRST_DUE_BOUNCE_FLAGGED'
+  | 'FIRST_DUE_FLAG_CLEARED'
   | 'DOCUMENT_UPLOADED'
   | 'DOCUMENT_DELETED'
   | 'DOCUMENT_SHARED'
@@ -354,8 +459,14 @@ export type SystemAuditAction =
   | 'SCHEDULE_UPDATED'
   | 'SCHEDULE_DELETED'
   | 'SCHEDULED_CHEQUES_SENT_TO_CLEARING'
+  | 'PDC_DEFERRED'
+  | 'PDC_HOLD_NETBANKING'
+  | 'PDC_HOLD_RELEASED'
+  | 'PDC_SETTLED_ON_HOLD'
   | 'BANK_HOLIDAY_UPDATED'
-  | 'DAY_BOOK_POSTED';
+  | 'DAY_BOOK_POSTED'
+  | 'PDF_EXPORTED'
+  | 'EOD_REPORT_CLOSED';
 
 export interface SystemAuditLogEntry {
   id: string;

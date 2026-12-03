@@ -41,6 +41,7 @@ function getActionTone(action: SystemAuditAction): {
 } {
   switch (action) {
     case 'BATCH_LOCKED':
+    case 'EOD_REPORT_CLOSED':
       return {
         iconBg: 'bg-[#16A34A]/10 border-[#16A34A]/30 text-[#16A34A]',
         text: 'text-[#16A34A]',

@@ -27,6 +27,7 @@ import {
   paginateReturnCheques,
   ReturnAckDocumentData,
 } from '../utils/pdfReturnAckGenerator';
+import { IncludeChequeNumberToggle } from './IncludeChequeNumberToggle';
 
 interface ReturnAckViewProps {
   profile: CorporateProfile;
@@ -42,6 +43,8 @@ interface ReturnAckViewProps {
     bankNames: string;
     batchId?: string;
     batchRef?: string;
+    includeChequeNumber: boolean;
+    filename?: string;
   }) => void;
   onBackToDashboard: () => void;
 }
@@ -71,6 +74,7 @@ export function ReturnAckView({
   const [selectedBatchId, setSelectedBatchId] = useState<string>(activeBatchId);
   const [letterDate, setLetterDate] = useState<string>(todayIso);
   const [signatoryChoice, setSignatoryChoice] = useState<'sig1' | 'sig2'>('sig1');
+  const [includeChequeNumber, setIncludeChequeNumber] = useState(true);
 
   const [bearer, setBearer] = useState<BearerAuthorization>({
     bearerName: profile.defaultMaker.split('(')[0].trim() || '',
@@ -159,6 +163,7 @@ export function ReturnAckView({
       signatoryName: activeSignatoryName,
       signatoryDesignation: activeSignatoryDesignation,
       scopeLabel,
+      includeChequeNumber,
     });
     setPdfDownloadNotice(result);
     setPrintFallbackHint(false);
@@ -171,6 +176,8 @@ export function ReturnAckView({
         .join(', '),
       batchId: scopeMode === 'active' ? selectedBatch?.id : undefined,
       batchRef: scopeMode === 'active' ? selectedBatch?.batchRef : 'All Batches',
+      includeChequeNumber,
+      filename: result.filename,
     });
   };
 
@@ -189,6 +196,7 @@ export function ReturnAckView({
           .join(', '),
         batchId: scopeMode === 'active' ? selectedBatch?.id : undefined,
         batchRef: scopeMode === 'active' ? selectedBatch?.batchRef : 'All Batches',
+        includeChequeNumber,
       });
     }
   };
@@ -218,7 +226,11 @@ export function ReturnAckView({
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <div className="flex flex-wrap items-center gap-3 shrink-0">
+            <IncludeChequeNumberToggle
+              value={includeChequeNumber}
+              onChange={setIncludeChequeNumber}
+            />
             <button
               type="button"
               onClick={handleDownloadPdf}
@@ -636,16 +648,18 @@ export function ReturnAckView({
                         </header>
                       )}
 
-                      {/* Required 6-Column Returned Cheques Summary Table */}
+                      {/* Returned Cheques Summary Table */}
                       <table className="w-full border-collapse border border-slate-400 text-[10px]">
                         <thead>
                           <tr className="bg-slate-100 border-b border-slate-400 text-slate-900 font-semibold">
                             <th className="border-r border-slate-300 py-1.5 px-1.5 text-center w-[34px]">
                               S.No
                             </th>
-                            <th className="border-r border-slate-300 py-1.5 px-2 text-left w-[78px]">
-                              Cheque Number
-                            </th>
+                            {includeChequeNumber && (
+                              <th className="border-r border-slate-300 py-1.5 px-2 text-left w-[78px]">
+                                Cheque Number
+                              </th>
+                            )}
                             <th className="border-r border-slate-300 py-1.5 px-2 text-left w-[74px]">
                               Cheque Date
                             </th>
@@ -669,9 +683,11 @@ export function ReturnAckView({
                               <td className="border-r border-slate-300 py-1.5 px-1.5 text-center font-mono-num text-slate-600">
                                 {serialNo}
                               </td>
-                              <td className="border-r border-slate-300 py-1.5 px-2 font-mono-num font-bold text-slate-950">
-                                {cheque.chequeNumber}
-                              </td>
+                              {includeChequeNumber && (
+                                <td className="border-r border-slate-300 py-1.5 px-2 font-mono-num font-bold text-slate-950">
+                                  {cheque.chequeNumber}
+                                </td>
+                              )}
                               <td className="border-r border-slate-300 py-1.5 px-2 font-mono-num whitespace-nowrap">
                                 {formatIndianDate(cheque.chequeDate)}
                               </td>
@@ -698,7 +714,7 @@ export function ReturnAckView({
                           <tfoot>
                             <tr className="bg-slate-100 border-t-2 border-slate-900 font-bold text-slate-950 text-[10.5px]">
                               <td
-                                colSpan={4}
+                                colSpan={includeChequeNumber ? 4 : 3}
                                 className="border-r border-slate-300 py-2 px-2 text-right"
                               >
                                 TOTAL RETURNED CHEQUES ({docItem.cheques.length}):

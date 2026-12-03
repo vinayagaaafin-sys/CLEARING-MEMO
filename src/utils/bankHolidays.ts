@@ -123,6 +123,33 @@ export function addMonthsIso(dateStr: string, months: number): string {
   return toIsoDate(dt);
 }
 
+export function daysDiffIso(laterIso: string, earlierIso: string): number {
+  if (!laterIso || !earlierIso) return 0;
+  const tLater = Date.parse(`${laterIso}T00:00:00Z`);
+  const tEarlier = Date.parse(`${earlierIso}T00:00:00Z`);
+  if (Number.isNaN(tLater) || Number.isNaN(tEarlier)) return 0;
+  return Math.round((tLater - tEarlier) / 86400000);
+}
+
+export function countWorkingDaysBetween(
+  laterIso: string,
+  earlierIso: string,
+  holidays: BankHoliday[]
+): number {
+  if (!laterIso || !earlierIso || laterIso <= earlierIso) return 0;
+  let cursor = addDaysIso(earlierIso, 1);
+  let count = 0;
+  let guard = 0;
+  while (cursor <= laterIso && guard < 366) {
+    if (!isBankHolidayDate(cursor, holidays).isHoliday) {
+      count += 1;
+    }
+    cursor = addDaysIso(cursor, 1);
+    guard += 1;
+  }
+  return count;
+}
+
 export function isBankHolidayDate(
   dateStr: string,
   holidays: BankHoliday[]

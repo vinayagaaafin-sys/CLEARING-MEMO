@@ -6,6 +6,7 @@ import { formatINR } from '../utils/indianCurrency';
 
 interface BounceModalProps {
   cheque: ChequeEntry;
+  maxPresentationsAllowed?: number;
   onConfirm: (data: {
     bounceReason: string;
     penaltyAmount: number;
@@ -17,7 +18,12 @@ interface BounceModalProps {
 
 const CUSTOM_OPTION = '__CUSTOM__';
 
-export function BounceModal({ cheque, onConfirm, onClose }: BounceModalProps) {
+export function BounceModal({
+  cheque,
+  maxPresentationsAllowed = 2,
+  onConfirm,
+  onClose,
+}: BounceModalProps) {
   const initialReason = cheque.bounceReason || BOUNCE_REASONS[0];
   const isInitialPreset = BOUNCE_REASONS.includes(initialReason);
   const [selectedPreset, setSelectedPreset] = useState(
@@ -36,6 +42,9 @@ export function BounceModal({ cheque, onConfirm, onClose }: BounceModalProps) {
 
   const resolvedReason =
     selectedPreset === CUSTOM_OPTION ? customReason.trim() : selectedPreset;
+  const currentPresentation = cheque.presentationCount || 1;
+  const isFirstInstallment = cheque.installmentNumber === 1;
+  const willLockAfterBounce = currentPresentation >= maxPresentationsAllowed;
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -82,14 +91,33 @@ export function BounceModal({ cheque, onConfirm, onClose }: BounceModalProps) {
                 {formatINR(cheque.amount)}
               </span>
             </div>
-            <div className="text-[#627D98] flex items-center gap-2">
+            <div className="text-[#627D98] flex flex-wrap items-center gap-2">
               <span className="font-mono-num">Chq #{cheque.chequeNumber}</span>
               <span>·</span>
               <span>{cheque.draweeBank}</span>
               <span>·</span>
               <span>{cheque.invoiceRef || 'No Invoice Ref'}</span>
+              <span>·</span>
+              <span className="font-mono-num font-semibold text-[#243B53]">
+                Presentation #{currentPresentation}
+              </span>
             </div>
           </div>
+
+          {(isFirstInstallment || willLockAfterBounce) && (
+            <div className="p-3 bg-[#DC2626]/10 border border-[#DC2626]/30 rounded-md text-xs text-[#DC2626] space-y-1">
+              {isFirstInstallment && (
+                <div>
+                  <strong>1st Installment Default Auto-Flag:</strong> Marking Installment #1 bounced will tag this customer as <strong>1ST DUE BOUNCED</strong> and alert upcoming PDCs.
+                </div>
+              )}
+              {willLockAfterBounce && (
+                <div>
+                  <strong>Re-Deposit Lock Triggered:</strong> Presentation #{currentPresentation} reaches the limit of {maxPresentationsAllowed}. Re-depositing this cheque leaf will be locked; collect via Net Banking / Cash or replacement cheque.
+                </div>
+              )}
+            </div>
+          )}
 
           <div className="space-y-2.5">
             <div>

@@ -2,8 +2,11 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   BarChart3,
+  CalendarClock,
   Check,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   Download,
   Edit3,
   FileCheck2,
@@ -11,6 +14,7 @@ import {
   History,
   Lock,
   Paperclip,
+  PauseCircle,
   Printer,
   RotateCcw,
   ScrollText,
@@ -35,8 +39,14 @@ import {
   CustomerDocument,
   CustomerProfile,
   DayBookEntry,
+  ReconciledStatementRecord,
+  ScheduledChequeItem,
   SystemAuditLogEntry,
 } from '../types/treasury';
+import {
+  daysDiffIso,
+  resolveEffectiveWorkingDate,
+} from '../utils/bankHolidays';
 import { getCustomerKey } from '../utils/customerHelpers';
 import {
   evaluateChequeDate,
@@ -52,10 +62,7 @@ import {
 } from './BankStatementReconcileModal';
 import { BatchLockModal } from './BatchLockModal';
 import { BounceModal } from './BounceModal';
-import {
-  DailyDepositScheduleWidget,
-  SendToClearingSelection,
-} from './DailyDepositScheduleWidget';
+import { DailyDepositScheduleWidget } from './DailyDepositScheduleWidget';
 import {
   RecoveryActionModal,
   RecoveryActionSubmission,
@@ -111,11 +118,20 @@ interface DashboardViewProps {
   auditLogs?: SystemAuditLogEntry[];
   chequeSchedules?: CustomerChequeSchedule[];
   bankHolidays?: BankHoliday[];
-  onSendScheduledChequesToClearing?: (
-    selections: SendToClearingSelection[],
-    depositDate: string,
-    companyBankAccountId: string
-  ) => void;
+  maxPresentationsAllowed?: number;
+  reconciledStatements?: ReconciledStatementRecord[];
+  onDeferScheduledCheque?: (params: {
+    scheduleId: string;
+    scheduledChequeId: string;
+    newDate: string;
+    reason: string;
+  }) => { ok: boolean; error?: string } | void;
+  onHoldScheduledCheque?: (params: {
+    scheduleId: string;
+    scheduledChequeId: string;
+    expectedPaymentDate?: string;
+    reason: string;
+  }) => { ok: boolean; error?: string } | void;
   onNavigateSchedules?: () => void;
 }
 
@@ -148,7 +164,10 @@ export function DashboardView({
   auditLogs = [],
   chequeSchedules = [],
   bankHolidays = [],
-  onSendScheduledChequesToClearing,
+  maxPresentationsAllowed = 2,
+  reconciledStatements = [],
+  onDeferScheduledCheque,
+  onHoldScheduledCheque,
   onNavigateSchedules,
 }: DashboardViewProps) {
   const [batchScope, setBatchScope] = useState<'active' | 'all'>('active');
@@ -160,10 +179,32 @@ export function DashboardView({
   const [filterCompliance, setFilterCompliance] = useState<'ALL' | 'ALERTS'>('ALL');
   const [dateFrom, setDateFrom] = useState('');
   const [dateTo, setDateTo] = useState('');
+  const [ledgerPage, setLedgerPage] = useState(1);
+  const [ledgerPageSize, setLedgerPageSize] = useState<25 | 50 | 100>(25);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [bounceTarget, setBounceTarget] = useState<ChequeEntry | null>(null);
   const [recoveryTarget, setRecoveryTarget] = useState<ChequeEntry | null>(null);
   const [recoveryNotice, setRecoveryNotice] = useState<string | null>(null);
+  const [deferModalTarget, setDeferModalTarget] = useState<{
+    cheque: ChequeEntry;
+    schedule: CustomerChequeSchedule;
+    item: ScheduledChequeItem;
+  } | null>(null);
+  const [deferNewDate, setDeferNewDate] = useState('');
+  const [deferReason, setDeferReason] = useState('Customer requested date shift');
+  const [deferError, setDeferError] = useState<string | null>(null);
+  const [holdModalTarget, setHoldModalTarget] = useState<{
+    cheque: ChequeEntry;
+    schedule: CustomerChequeSchedule;
+    item: ScheduledChequeItem;
+  } | null>(null);
+  const [holdExpectedDate, setHoldExpectedDate] = useState(() =>
+    new Date().toISOString().slice(0, 10)
+  );
+  const [holdReason, setHoldReason] = useState(
+    'Do Not Deposit — Customer paying via Net Banking / UPI'
+  );
+  const [holdError, setHoldError] = useState<string | null>(null);
   const [lockModalMode, setLockModalMode] = useState<'lock' | 'unlock' | null>(null);
   const [showAuditHistory, setShowAuditHistory] = useState(false);
   const [historyDrawerCheque, setHistoryDrawerCheque] =
@@ -193,6 +234,34 @@ export function DashboardView({
     setDraftBatchStatus(activeBatch?.status || 'Draft');
     setBatchStatusSaved(false);
   }, [activeBatch?.id, activeBatch?.status]);
+
+  useEffect(() => {
+    setLedgerPage(1);
+  }, [
+    batchScope,
+    activeBatch?.id,
+    searchQuery,
+    filterBankId,
+    filterClearingType,
+    filterStatus,
+    filterCompliance,
+    dateFrom,
+    dateTo,
+    ledgerPageSize,
+  ]);
+
+  const scheduleItemMap = useMemo(() => {
+    const map = new Map<
+      string,
+      { schedule: CustomerChequeSchedule; item: ScheduledChequeItem }
+    >();
+    for (const sch of chequeSchedules) {
+      for (const item of sch.cheques || []) {
+        map.set(`${sch.id}::${item.id}`, { schedule: sch, item });
+      }
+    }
+    return map;
+  }, [chequeSchedules]);
 
   const bankMap = useMemo(
     () => new Map(bankAccounts.map((a) => [a.id, a])),
@@ -295,7 +364,10 @@ export function DashboardView({
       if (c.status === 'Cleared') {
         clearedAmount += c.amount;
         clearedCount += 1;
-      } else if (c.status === 'Settled / Recovered') {
+      } else if (
+        c.status === 'Settled / Recovered' ||
+        c.status === 'RECEIVED_VIA_NETBANKING'
+      ) {
         const paid = Math.min(c.amount, Math.max(0, c.recoveredAmount ?? c.amount));
         clearedAmount += paid;
         clearedCount += 1;
@@ -398,6 +470,16 @@ export function DashboardView({
         batchIds: new Set<string>(),
       },
       {
+        key: 'RECEIVED_VIA_NETBANKING',
+        label: 'Received via NB',
+        barColor: 'bg-[#0D9488]',
+        dotColor: 'bg-[#0D9488]',
+        textColor: 'text-[#0F766E]',
+        count: 0,
+        amount: 0,
+        batchIds: new Set<string>(),
+      },
+      {
         key: 'Re-Deposited',
         label: 'Re-Deposited',
         barColor: 'bg-[#176B87]',
@@ -446,7 +528,8 @@ export function DashboardView({
           submittedCount += 1;
         } else if (
           chq.status === 'Cleared' ||
-          chq.status === 'Settled / Recovered'
+          chq.status === 'Settled / Recovered' ||
+          chq.status === 'RECEIVED_VIA_NETBANKING'
         ) {
           clearedCount += 1;
         } else if (chq.status === 'Returned / Bounced') {
@@ -650,16 +733,21 @@ export function DashboardView({
 
   return (
     <div className="space-y-6">
-      {/* Top Priority Card: Today's Scheduled Cheques to Deposit */}
-      {onSendScheduledChequesToClearing && (
-        <DailyDepositScheduleWidget
-          schedules={chequeSchedules}
-          bankAccounts={bankAccounts}
-          holidays={bankHolidays}
-          onSendToClearingBatch={onSendScheduledChequesToClearing}
-          onNavigateSchedules={onNavigateSchedules}
-        />
-      )}
+      {/* Top Priority Card: Today's Auto-Ready Bank Batches */}
+      <DailyDepositScheduleWidget
+        batches={batches}
+        cheques={cheques}
+        bankAccounts={bankAccounts}
+        schedules={chequeSchedules}
+        activeBatchId={activeBatch?.id}
+        onSelectBatch={(batchId) => {
+          onSelectBatch(batchId);
+          setBatchScope('active');
+          setSelectedIds([]);
+        }}
+        onNavigatePrintMemo={onNavigatePrintMemo}
+        onNavigateSchedules={onNavigateSchedules}
+      />
 
       {/* KPI Summary Strip - 4 clean flat cells with hairline dividers */}
       <section
@@ -1461,6 +1549,7 @@ export function DashboardView({
                 <option value="Cleared">Cleared</option>
                 <option value="Returned / Bounced">Returned / Bounced</option>
                 <option value="Settled / Recovered">Settled / Recovered</option>
+                <option value="RECEIVED_VIA_NETBANKING">Received via Net Banking</option>
                 <option value="Re-Deposited">Re-Deposited</option>
               </select>
 
@@ -1718,7 +1807,18 @@ export function DashboardView({
                   </td>
                 </tr>
               ) : (
-                filteredCheques.map((chq, idx) => {
+                (() => {
+                  const totalPages = Math.max(
+                    1,
+                    Math.ceil(filteredCheques.length / ledgerPageSize)
+                  );
+                  const safePage = Math.min(ledgerPage, totalPages);
+                  const startIdx = (safePage - 1) * ledgerPageSize;
+                  const paginatedCheques = filteredCheques.slice(
+                    startIdx,
+                    startIdx + ledgerPageSize
+                  );
+                  return paginatedCheques.map((chq, idx) => {
                   const batch = batchMap.get(chq.batchId);
                   const depositAcc = bankMap.get(chq.companyBankAccountId);
                   const dateEval = evaluateChequeDate(
@@ -1730,6 +1830,14 @@ export function DashboardView({
                   );
                   const isHighVal = chq.amount >= 200000;
                   const isRowLocked = Boolean(batch?.isLocked);
+                  const schedMatch =
+                    chq.scheduleId && chq.scheduleItemId
+                      ? scheduleItemMap.get(`${chq.scheduleId}::${chq.scheduleItemId}`)
+                      : undefined;
+                  const canDeferOrHoldRow =
+                    chq.status === 'Draft' &&
+                    !isRowLocked &&
+                    Boolean(schedMatch);
 
                   return (
                     <tr
@@ -1750,7 +1858,7 @@ export function DashboardView({
                         />
                       </td>
                       <td className="py-2.5 px-2.5 align-top font-mono-num text-[#627D98]">
-                        {String(idx + 1).padStart(2, '0')}
+                        {String(startIdx + idx + 1).padStart(2, '0')}
                       </td>
                       <td className="py-2.5 px-3 align-top">
                         <div className="font-mono-num font-medium text-[#243B53] whitespace-nowrap">
@@ -1780,6 +1888,21 @@ export function DashboardView({
                             Presentation
                           </div>
                         )}
+                        {chq.installmentNumber === 1 &&
+                          (chq.status === 'Returned / Bounced' ||
+                            chq.hasBounceHistory) && (
+                            <span className="mt-0.5 inline-block px-1.5 py-0.5 rounded bg-[#DC2626]/10 border border-[#DC2626]/30 text-[9px] font-bold text-[#DC2626]">
+                              1ST DUE BOUNCED
+                            </span>
+                          )}
+                        {chq.status === 'Returned / Bounced' &&
+                          (chq.maxPresentationsReached ||
+                            (chq.presentationCount ?? 1) >=
+                              maxPresentationsAllowed) && (
+                            <span className="mt-0.5 ml-1 inline-block px-1.5 py-0.5 rounded bg-[#102A43] text-white text-[9px] font-bold">
+                              DEPOSIT LOCKED
+                            </span>
+                          )}
                         {chq.replacesChequeNumber && (
                           <div className="text-[10px] font-medium text-[#16A34A] mt-0.5 font-mono-num">
                             Replaces #{chq.replacesChequeNumber}
@@ -1871,7 +1994,8 @@ export function DashboardView({
                           }}
                           className={`px-2 py-1 text-[11px] font-semibold rounded border bg-white focus:outline-none focus:ring-2 focus:ring-[#14B8A6]/30 ${
                             chq.status === 'Cleared' ||
-                            chq.status === 'Settled / Recovered'
+                            chq.status === 'Settled / Recovered' ||
+                            chq.status === 'RECEIVED_VIA_NETBANKING'
                               ? 'border-[#16A34A]/40 text-[#16A34A]'
                               : chq.status === 'Re-Deposited'
                               ? 'border-[#176B87]/40 text-[#176B87]'
@@ -1887,6 +2011,7 @@ export function DashboardView({
                           <option value="Cleared">Cleared</option>
                           <option value="Returned / Bounced">Returned / Bounced</option>
                           <option value="Settled / Recovered">Settled / Recovered</option>
+                          <option value="RECEIVED_VIA_NETBANKING">Received via Net Banking</option>
                           <option value="Re-Deposited">Re-Deposited</option>
                         </select>
                         {chq.status === 'Returned / Bounced' && (
@@ -1906,21 +2031,27 @@ export function DashboardView({
                                 className="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-semibold text-[#102A43] bg-[#14B8A6] hover:bg-[#0D9488] hover:text-white rounded transition-colors whitespace-nowrap"
                               >
                                 <Wallet className="w-2.5 h-2.5" aria-hidden="true" />
-                                <span>Record Recovery / Action</span>
+                                <span>Mark Received / Action</span>
                               </button>
                             )}
                           </div>
                         )}
-                        {chq.status === 'Settled / Recovered' && (
+                        {(chq.status === 'Settled / Recovered' ||
+                          chq.status === 'RECEIVED_VIA_NETBANKING') && (
                           <div className="mt-1 space-y-0.5 text-[10px] text-[#627D98]">
-                            <div className="font-mono-num truncate max-w-[165px]">
-                              {chq.recoveryMode}
+                            <div className="font-mono-num truncate max-w-[165px] text-[#16A34A] font-medium">
+                              {chq.settledViaMode || chq.recoveryMode || 'Net Banking'}
                               {chq.replacementChequeNumber
                                 ? ` (#${chq.replacementChequeNumber})`
                                 : chq.recoveryRef
-                                ? ` (${chq.recoveryRef})`
+                                ? ` · ${chq.recoveryRef}`
                                 : ''}
                             </div>
+                            {chq.hasBounceHistory && chq.bounceReason && (
+                              <div className="text-[10px] text-[#DC2626]/80 truncate max-w-[165px]">
+                                Prev Bounce: {chq.bounceReason}
+                              </div>
+                            )}
                             {(chq.recoveredAmount ?? 0) < chq.amount &&
                               onExecuteRecoveryAction && (
                                 <button
@@ -2059,10 +2190,60 @@ export function DashboardView({
                             </button>
                           )}
                         </div>
+                        {canDeferOrHoldRow && schedMatch && (
+                          <div className="mt-1.5 flex flex-wrap items-center justify-end gap-1">
+                            {onDeferScheduledCheque && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setDeferModalTarget({
+                                    cheque: chq,
+                                    schedule: schedMatch.schedule,
+                                    item: schedMatch.item,
+                                  });
+                                  setDeferNewDate(schedMatch.item.effectiveDate);
+                                  setDeferReason('Customer requested date shift');
+                                  setDeferError(null);
+                                }}
+                                title="Reschedule / Defer PDC Date (auto-moves to new date's Draft batch)"
+                                className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-medium text-[#243B53] bg-white border border-[#D9E2EC] rounded hover:bg-[#F4F7FA] whitespace-nowrap"
+                              >
+                                <CalendarClock className="w-2.5 h-2.5 text-[#176B87]" />
+                                <span>Defer</span>
+                              </button>
+                            )}
+                            {onHoldScheduledCheque && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setHoldModalTarget({
+                                    cheque: chq,
+                                    schedule: schedMatch.schedule,
+                                    item: schedMatch.item,
+                                  });
+                                  setHoldExpectedDate(
+                                    schedMatch.item.effectiveDate ||
+                                      new Date().toISOString().slice(0, 10)
+                                  );
+                                  setHoldReason(
+                                    'Do Not Deposit — Customer paying via Net Banking / UPI'
+                                  );
+                                  setHoldError(null);
+                                }}
+                                title="Do Not Deposit — Hold for Net Banking & remove from Draft batch"
+                                className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-medium text-[#B45309] bg-[#F59E0B]/10 border border-[#F59E0B]/30 rounded hover:bg-[#F59E0B]/20 whitespace-nowrap"
+                              >
+                                <PauseCircle className="w-2.5 h-2.5" />
+                                <span>Hold NB</span>
+                              </button>
+                            )}
+                          </div>
+                        )}
                       </td>
                     </tr>
                   );
-                })
+                });
+                })()
               )}
             </tbody>
             {filteredCheques.length > 0 && (
@@ -2082,12 +2263,81 @@ export function DashboardView({
             )}
           </table>
         </div>
+
+        {/* High-Volume Ledger Pagination Footer */}
+        {filteredCheques.length > 0 && (() => {
+          const totalPages = Math.max(
+            1,
+            Math.ceil(filteredCheques.length / ledgerPageSize)
+          );
+          const safePage = Math.min(ledgerPage, totalPages);
+          const startRow = (safePage - 1) * ledgerPageSize + 1;
+          const endRow = Math.min(
+            filteredCheques.length,
+            safePage * ledgerPageSize
+          );
+          return (
+            <div className="px-4 py-3 border-t border-[#D9E2EC] bg-[#F4F7FA] flex flex-wrap items-center justify-between gap-3 text-xs text-[#627D98]">
+              <div className="font-mono-num">
+                Showing <strong className="text-[#102A43]">{startRow}</strong>–
+                <strong className="text-[#102A43]">{endRow}</strong> of{' '}
+                <strong className="text-[#102A43]">{filteredCheques.length}</strong>{' '}
+                instrument{filteredCheques.length === 1 ? '' : 's'}
+              </div>
+              <div className="flex flex-wrap items-center gap-3">
+                <label className="inline-flex items-center gap-1.5">
+                  <span>Rows:</span>
+                  <select
+                    aria-label="Rows per page"
+                    value={ledgerPageSize}
+                    onChange={(e) =>
+                      setLedgerPageSize(Number(e.target.value) as 25 | 50 | 100)
+                    }
+                    className="px-2 py-1 text-xs font-mono-num border border-[#D9E2EC] rounded bg-white text-[#102A43]"
+                  >
+                    <option value={25}>25</option>
+                    <option value={50}>50</option>
+                    <option value={100}>100</option>
+                  </select>
+                </label>
+                {totalPages > 1 && (
+                  <div className="inline-flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={safePage <= 1}
+                      onClick={() => setLedgerPage((p) => Math.max(1, p - 1))}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-[#243B53] bg-white border border-[#D9E2EC] rounded hover:bg-[#F4F7FA] disabled:opacity-45"
+                    >
+                      <ChevronLeft className="w-3.5 h-3.5" />
+                      <span>Prev</span>
+                    </button>
+                    <span className="font-mono-num px-1.5 text-[#102A43] font-semibold">
+                      Page {safePage} / {totalPages}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={safePage >= totalPages}
+                      onClick={() =>
+                        setLedgerPage((p) => Math.min(totalPages, p + 1))
+                      }
+                      className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-[#243B53] bg-white border border-[#D9E2EC] rounded hover:bg-[#F4F7FA] disabled:opacity-45"
+                    >
+                      <span>Next</span>
+                      <ChevronRight className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
+          );
+        })()}
       </section>
 
       {/* Bounce Reason & Penalty Modal */}
       {bounceTarget && (
         <BounceModal
           cheque={bounceTarget}
+          maxPresentationsAllowed={maxPresentationsAllowed}
           onClose={() => setBounceTarget(null)}
           onConfirm={(data) => {
             onUpdateChequeStatus([bounceTarget.id], 'Returned / Bounced', data);
@@ -2200,6 +2450,7 @@ export function DashboardView({
           bankAccounts={bankAccounts}
           customers={customers}
           existingDayBookEntries={dayBookEntries}
+          existingStatements={reconciledStatements}
           onQuickAddBankAccount={onQuickAddBankAccount}
           onConfirmReconcile={(payload) => {
             onReconcileReturnedCheques(payload);
@@ -2236,6 +2487,9 @@ export function DashboardView({
           batches={batches}
           bankAccounts={bankAccounts}
           activeBatchId={activeBatchId}
+          maxPresentationsAllowed={maxPresentationsAllowed}
+          existingCheques={cheques}
+          existingDayBookEntries={dayBookEntries}
           onClose={() => setRecoveryTarget(null)}
           onSubmit={(submission) => {
             onExecuteRecoveryAction(recoveryTarget.id, submission);
@@ -2243,16 +2497,294 @@ export function DashboardView({
               submission.choice === 'RE_PRESENT'
                 ? `Cheque #${recoveryTarget.chequeNumber} moved to Re-Deposit (${
                     (recoveryTarget.presentationCount || 1) + 1
-                  }nd-time presentation).`
+                  }${
+                    (recoveryTarget.presentationCount || 1) + 1 === 2
+                      ? 'nd'
+                      : (recoveryTarget.presentationCount || 1) + 1 === 3
+                      ? 'rd'
+                      : 'th'
+                  }-time presentation).`
                 : submission.choice === 'REPLACEMENT_CHEQUE'
                 ? `Replacement cheque #${submission.newChequeNumber} saved and #${recoveryTarget.chequeNumber} marked Settled / Recovered.`
-                : `Recovery payment of ${formatINR(
-                    submission.receivedAmount
-                  )} saved for cheque #${recoveryTarget.chequeNumber}.`;
+                : `Marked bounced cheque #${recoveryTarget.chequeNumber} received via ${
+                    submission.paymentMode ||
+                    (submission.choice === 'CASH' ? 'Cash' : 'Net Banking')
+                  } (${formatINR(submission.receivedAmount)} principal${
+                    submission.bounceChargesCollected > 0
+                      ? ` + ${formatINR(submission.bounceChargesCollected)} penalty`
+                      : ''
+                  }) & posted CR to Day Book.`;
             setRecoveryNotice(msg);
             setRecoveryTarget(null);
           }}
         />
+      )}
+
+      {/* Direct Defer PDC Date Modal from Draft Batch */}
+      {deferModalTarget && (() => {
+        const preview = deferNewDate
+          ? resolveEffectiveWorkingDate(deferNewDate, true, bankHolidays)
+          : null;
+        const staleDays = preview
+          ? daysDiffIso(preview.effectiveDate, deferModalTarget.item.originalDate)
+          : 0;
+        const isStaleBlocked = staleDays > 90;
+
+        return (
+          <div
+            className="fixed inset-0 z-50 bg-[#102A43]/60 flex items-center justify-center p-4"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="dash-defer-pdc-title"
+          >
+            <div className="bg-white border border-[#D9E2EC] rounded-lg max-w-md w-full overflow-hidden shadow-xl">
+              <div className="px-5 py-3.5 border-b border-[#D9E2EC] bg-[#F4F7FA] flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2">
+                  <CalendarClock className="w-4 h-4 text-[#176B87]" />
+                  <h3
+                    id="dash-defer-pdc-title"
+                    className="text-sm font-semibold text-[#102A43]"
+                  >
+                    Reschedule / Defer PDC from Draft Batch
+                  </h3>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setDeferModalTarget(null)}
+                  className="p-1 text-[#627D98] hover:text-[#102A43] rounded"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="p-5 space-y-4 text-xs">
+                <div className="p-3 bg-[#F4F7FA] border border-[#D9E2EC] rounded-md space-y-1">
+                  <div className="flex justify-between">
+                    <span className="text-[#627D98]">Party:</span>
+                    <strong className="text-[#102A43]">
+                      {deferModalTarget.schedule.customerName}
+                    </strong>
+                  </div>
+                  <div className="flex justify-between font-mono-num">
+                    <span className="text-[#627D98]">Cheque #:</span>
+                    <strong className="text-[#102A43]">
+                      {deferModalTarget.item.chequeNumber} ·{' '}
+                      {formatINR(deferModalTarget.item.amount)}
+                    </strong>
+                  </div>
+                  <div className="flex justify-between font-mono-num">
+                    <span className="text-[#627D98]">Original Leaf Date:</span>
+                    <strong className="text-[#243B53]">
+                      {formatIndianDate(deferModalTarget.item.originalDate)}
+                    </strong>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-[#243B53] mb-1">
+                    Requested New Deposit Date <span className="text-[#DC2626]">*</span>
+                  </label>
+                  <input
+                    type="date"
+                    value={deferNewDate}
+                    onChange={(e) => {
+                      setDeferNewDate(e.target.value);
+                      setDeferError(null);
+                    }}
+                    className="w-full px-3 py-2 text-xs font-mono-num border border-[#D9E2EC] rounded-md bg-white text-[#102A43]"
+                  />
+                  {preview && (
+                    <div className="mt-1.5 text-[11px] space-y-0.5">
+                      <div className="text-[#243B53]">
+                        Auto-Moves to Draft Batch Date:{' '}
+                        <strong className="font-mono-num text-[#102A43]">
+                          {formatIndianDate(preview.effectiveDate)}
+                        </strong>
+                        {preview.shiftReason && (
+                          <span className="ml-1.5 text-[#B45309]">
+                            ({preview.shiftReason})
+                          </span>
+                        )}
+                      </div>
+                      <div
+                        className={`font-mono-num ${
+                          isStaleBlocked ? 'text-[#DC2626] font-semibold' : 'text-[#627D98]'
+                        }`}
+                      >
+                        Instrument Age from Original Date: {staleDays} / 90 days max
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {isStaleBlocked && (
+                  <div className="p-2.5 bg-[#DC2626]/10 border border-[#DC2626]/30 rounded text-[11px] text-[#DC2626] flex items-start gap-2">
+                    <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                    <span>
+                      RBI 90-day stale cheque guard: Cannot defer beyond 90 days from {formatIndianDate(deferModalTarget.item.originalDate)}.
+                    </span>
+                  </div>
+                )}
+
+                <div>
+                  <label className="block text-xs font-medium text-[#243B53] mb-1">
+                    Reason / Audit Note <span className="text-[#DC2626]">*</span>
+                  </label>
+                  <input
+                    type="text"
+                    value={deferReason}
+                    onChange={(e) => setDeferReason(e.target.value)}
+                    className="w-full px-3 py-2 text-xs border border-[#D9E2EC] rounded-md bg-white text-[#243B53]"
+                  />
+                </div>
+
+                {deferError && (
+                  <p className="text-xs text-[#DC2626] font-medium">{deferError}</p>
+                )}
+              </div>
+
+              <div className="px-5 py-3.5 border-t border-[#D9E2EC] bg-[#F4F7FA] flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setDeferModalTarget(null)}
+                  className="px-4 py-2 text-xs font-medium text-[#243B53] bg-white border border-[#D9E2EC] rounded-md hover:bg-[#F4F7FA]"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={!deferNewDate || !deferReason.trim() || isStaleBlocked}
+                  onClick={() => {
+                    if (!onDeferScheduledCheque || !deferModalTarget) return;
+                    const res = onDeferScheduledCheque({
+                      scheduleId: deferModalTarget.schedule.id,
+                      scheduledChequeId: deferModalTarget.item.id,
+                      newDate: deferNewDate,
+                      reason: deferReason.trim(),
+                    });
+                    if (res && !res.ok) {
+                      setDeferError(res.error || 'Could not defer PDC.');
+                      return;
+                    }
+                    setRecoveryNotice(
+                      `Deferred Cheque #${deferModalTarget.item.chequeNumber} (${deferModalTarget.schedule.customerName}) and auto-moved to ${formatIndianDate(preview?.effectiveDate || deferNewDate)} Draft batch.`
+                    );
+                    setDeferModalTarget(null);
+                  }}
+                  className="px-4 py-2 text-xs font-semibold text-[#102A43] bg-[#14B8A6] rounded-md hover:bg-[#0D9488] disabled:opacity-45 transition-colors"
+                >
+                  Move to New Date Batch
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* Direct Do Not Deposit / Hold for Net Banking Modal from Draft Batch */}
+      {holdModalTarget && (
+        <div
+          className="fixed inset-0 z-50 bg-[#102A43]/60 flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="dash-hold-nb-title"
+        >
+          <div className="bg-white border border-[#D9E2EC] rounded-lg max-w-md w-full overflow-hidden shadow-xl">
+            <div className="px-5 py-3.5 border-b border-[#D9E2EC] bg-[#F4F7FA] flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <PauseCircle className="w-4 h-4 text-[#B45309]" />
+                <h3
+                  id="dash-hold-nb-title"
+                  className="text-sm font-semibold text-[#102A43]"
+                >
+                  Do Not Deposit — Hold for Net Banking
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setHoldModalTarget(null)}
+                className="p-1 text-[#627D98] hover:text-[#102A43] rounded"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4 text-xs">
+              <div className="p-3 bg-[#F59E0B]/10 border border-[#F59E0B]/30 rounded-md text-[#243B53]">
+                Cheque <strong>#{holdModalTarget.item.chequeNumber}</strong> (
+                <strong className="font-mono-num">
+                  {formatINR(holdModalTarget.item.amount)}
+                </strong>
+                ) for <strong>{holdModalTarget.schedule.customerName}</strong> will be immediately removed from this Draft clearing batch and held until Net Banking UTR is recorded.
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-[#243B53] mb-1">
+                  Expected Net Banking Payment Date
+                </label>
+                <input
+                  type="date"
+                  value={holdExpectedDate}
+                  onChange={(e) => setHoldExpectedDate(e.target.value)}
+                  className="w-full px-3 py-2 text-xs font-mono-num border border-[#D9E2EC] rounded-md bg-white text-[#102A43]"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-[#243B53] mb-1">
+                  Hold Reason <span className="text-[#DC2626]">*</span>
+                </label>
+                <input
+                  type="text"
+                  value={holdReason}
+                  onChange={(e) => {
+                    setHoldReason(e.target.value);
+                    setHoldError(null);
+                  }}
+                  className="w-full px-3 py-2 text-xs border border-[#D9E2EC] rounded-md bg-white text-[#243B53]"
+                />
+              </div>
+
+              {holdError && (
+                <p className="text-xs text-[#DC2626] font-medium">{holdError}</p>
+              )}
+            </div>
+
+            <div className="px-5 py-3.5 border-t border-[#D9E2EC] bg-[#F4F7FA] flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setHoldModalTarget(null)}
+                className="px-4 py-2 text-xs font-medium text-[#243B53] bg-white border border-[#D9E2EC] rounded-md hover:bg-[#F4F7FA]"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={!holdReason.trim()}
+                onClick={() => {
+                  if (!onHoldScheduledCheque || !holdModalTarget) return;
+                  const res = onHoldScheduledCheque({
+                    scheduleId: holdModalTarget.schedule.id,
+                    scheduledChequeId: holdModalTarget.item.id,
+                    expectedPaymentDate: holdExpectedDate || undefined,
+                    reason: holdReason.trim(),
+                  });
+                  if (res && !res.ok) {
+                    setHoldError(res.error || 'Could not place cheque on hold.');
+                    return;
+                  }
+                  setRecoveryNotice(
+                    `Removed Cheque #${holdModalTarget.item.chequeNumber} (${holdModalTarget.schedule.customerName}) from Draft batch and placed on Net Banking Hold.`
+                  );
+                  setHoldModalTarget(null);
+                }}
+                className="px-4 py-2 text-xs font-semibold text-white bg-[#B45309] rounded-md hover:bg-[#92400E] disabled:opacity-45 transition-colors"
+              >
+                Remove from Batch &amp; Hold
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

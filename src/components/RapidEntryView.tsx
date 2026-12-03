@@ -808,6 +808,7 @@ export function RapidEntryView({
               <option value="Cleared">Cleared</option>
               <option value="Returned / Bounced">Returned / Bounced</option>
               <option value="Settled / Recovered">Settled / Recovered</option>
+              <option value="RECEIVED_VIA_NETBANKING">Received via Net Banking</option>
               <option value="Re-Deposited">Re-Deposited</option>
             </select>
           </div>

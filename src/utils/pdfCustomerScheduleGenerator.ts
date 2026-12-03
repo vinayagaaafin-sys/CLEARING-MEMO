@@ -4,7 +4,6 @@ import {
   CompanyWorkspace,
   CustomerChequeSchedule,
 } from '../types/treasury';
-import { resolveInstallmentPaidInfo } from './customerHelpers';
 import { formatIndianDate, formatINR } from './indianCurrency';
 import { getFrequencyLabel, round2 } from './loanCalculator';
 import { getCompanyMonogram } from './pdfReturnAckGenerator';
@@ -37,6 +36,7 @@ export interface CustomerSchedulePdfOptions {
   schedule: CustomerChequeSchedule;
   selectedPayeeAccount?: CompanyBankAccount | null;
   payeeNameOverride?: string;
+  includeChequeNumber?: boolean;
 }
 
 export function formatPayeeDisplayName(
@@ -57,6 +57,7 @@ export function generateCustomerSchedulePdf({
   schedule,
   selectedPayeeAccount,
   payeeNameOverride,
+  includeChequeNumber = true,
 }: CustomerSchedulePdfOptions): { filename: string; blobUrl: string } {
   const pdf = new jsPDF({
     orientation: 'portrait',
@@ -72,7 +73,6 @@ export function generateCustomerSchedulePdf({
 
   const todayIso = new Date().toISOString().slice(0, 10);
   const profile = company.profile;
-  const chequeById = new Map(company.cheques.map((c) => [c.id, c]));
   const rows = schedule.cheques || [];
 
   const totalDueAmt = round2(
@@ -318,15 +318,22 @@ export function generateCustomerSchedulePdf({
 
   y = headerCardTop + headerCardH + 6;
 
-  // 2. SCHEDULE TABLE (Strictly excluding Cus Name and Loan Amt columns)
-  const cols = [
-    { label: 'Inst #', x: LEFT, w: 14, align: 'center' as const },
-    { label: 'Due Date', x: LEFT + 14, w: 30, align: 'left' as const },
-    { label: 'Cheque No', x: LEFT + 44, w: 28, align: 'left' as const },
-    { label: 'Cus Bank', x: LEFT + 72, w: 58, align: 'left' as const },
-    { label: 'Due Amt (Rs.)', x: LEFT + 130, w: 32, align: 'right' as const },
-    { label: 'Status', x: LEFT + 162, w: 24, align: 'center' as const },
-  ];
+  // 2. SCHEDULE TABLE (Strictly excluding Cus Name, Loan Amt, and Status columns)
+  const cols = includeChequeNumber
+    ? [
+        { key: 'inst', label: 'Inst #', x: LEFT, w: 14, align: 'center' as const },
+        { key: 'date', label: 'Due Date', x: LEFT + 14, w: 36, align: 'left' as const },
+        { key: 'chqno', label: 'Cheque No', x: LEFT + 50, w: 28, align: 'left' as const },
+        { key: 'bank', label: 'Cus Bank', x: LEFT + 78, w: 76, align: 'left' as const },
+        { key: 'amount', label: 'Due Amt (Rs.)', x: LEFT + 154, w: 32, align: 'right' as const },
+      ]
+    : [
+        { key: 'inst', label: 'Inst #', x: LEFT, w: 14, align: 'center' as const },
+        { key: 'date', label: 'Due Date', x: LEFT + 14, w: 44, align: 'left' as const },
+        { key: 'bank', label: 'Cus Bank', x: LEFT + 58, w: 96, align: 'left' as const },
+        { key: 'amount', label: 'Due Amt (Rs.)', x: LEFT + 154, w: 32, align: 'right' as const },
+      ];
+  const colByKey = new Map(cols.map((c) => [c.key, c]));
 
   const drawTableHeader = () => {
     const hh = 7.5;
@@ -372,8 +379,13 @@ export function generateCustomerSchedulePdf({
     pdf.text('No scheduled dues found for this customer schedule.', LEFT + 4, y + 6.3);
     y += 10;
   } else {
+    const instCol = colByKey.get('inst')!;
+    const dateCol = colByKey.get('date')!;
+    const chqNoCol = colByKey.get('chqno');
+    const bankCol = colByKey.get('bank')!;
+    const amountCol = colByKey.get('amount')!;
+
     rows.forEach((item, idx) => {
-      const paidInfo = resolveInstallmentPaidInfo(item, chequeById);
       const rowH = 7.4;
       ensureSpace(rowH, true);
 
@@ -393,7 +405,7 @@ export function generateCustomerSchedulePdf({
       pdf.setFont('courier', 'normal');
       pdf.setFontSize(7.4);
       pdf.setTextColor(71, 85, 105);
-      pdf.text(String(item.dueNumber ?? idx + 1), LEFT + 7, y + 5, {
+      pdf.text(String(item.dueNumber ?? idx + 1), instCol.x + instCol.w / 2, y + 5, {
         align: 'center',
       });
 
@@ -402,49 +414,30 @@ export function generateCustomerSchedulePdf({
       pdf.setTextColor(15, 23, 42);
       pdf.text(
         formatIndianDate(item.effectiveDate || item.originalDate),
-        LEFT + 16,
+        dateCol.x + 2,
         y + 5
       );
 
-      // Cheque No
-      pdf.setFont('courier', 'bold');
-      pdf.setTextColor(23, 107, 135);
-      pdf.text(fitText(pdf, item.chequeNumber || '-', 24), LEFT + 46, y + 5);
+      // Cheque No (when enabled)
+      if (chqNoCol) {
+        pdf.setFont('courier', 'bold');
+        pdf.setTextColor(23, 107, 135);
+        pdf.text(fitText(pdf, item.chequeNumber || '-', chqNoCol.w - 4), chqNoCol.x + 2, y + 5);
+      }
 
       // Cus Bank (Drawee Bank / Branch)
       pdf.setFont('helvetica', 'normal');
       pdf.setFontSize(7.3);
       pdf.setTextColor(36, 59, 83);
-      pdf.text(fitText(pdf, cusBankLabel, 54), LEFT + 74, y + 5);
+      pdf.text(fitText(pdf, cusBankLabel, bankCol.w - 4), bankCol.x + 2, y + 5);
 
       // Due Amt
       pdf.setFont('courier', 'bold');
       pdf.setFontSize(7.6);
       pdf.setTextColor(15, 23, 42);
-      pdf.text(formatINR(item.amount, false), LEFT + 160, y + 5, {
+      pdf.text(formatINR(item.amount, false), amountCol.x + amountCol.w - 2, y + 5, {
         align: 'right',
       });
-
-      // Status
-      pdf.setFont('helvetica', 'bold');
-      pdf.setFontSize(6.8);
-      if (paidInfo.isPaid) {
-        pdf.setTextColor(4, 120, 87);
-      } else if (paidInfo.effectiveStatus === 'Returned / Bounced') {
-        pdf.setTextColor(185, 28, 28);
-      } else if (paidInfo.effectiveStatus === 'In Clearing') {
-        pdf.setTextColor(29, 78, 216);
-      } else {
-        pdf.setTextColor(100, 116, 139);
-      }
-      const statusText = paidInfo.isPaid
-        ? 'PAID'
-        : paidInfo.effectiveStatus === 'Returned / Bounced'
-        ? 'BOUNCED'
-        : paidInfo.effectiveStatus === 'In Clearing'
-        ? 'CLEARING'
-        : 'SCHEDULED';
-      pdf.text(statusText, LEFT + 174, y + 5, { align: 'center' });
 
       y += rowH;
     });
@@ -525,7 +518,8 @@ export function generateCustomerSchedulePdf({
     .replace(/[^a-zA-Z0-9]+/g, '_')
     .replace(/^_+|_+$/g, '')
     .slice(0, 40);
-  const filename = `CUS_SCH_${cleanCusName || 'Schedule'}_${todayIso}.pdf`;
+  const chqSuffix = includeChequeNumber ? '' : '_WithoutChqNo';
+  const filename = `CUS_SCH_${cleanCusName || 'Schedule'}_${todayIso}${chqSuffix}.pdf`;
   const blob = pdf.output('blob');
   const blobUrl = URL.createObjectURL(blob);
   pdf.save(filename);

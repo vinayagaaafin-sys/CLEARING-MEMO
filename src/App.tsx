@@ -6,6 +6,7 @@ import {
   Building2,
   CalendarCheck2,
   CheckCircle2,
+  ClipboardCheck,
   Download,
   FileCheck2,
   FilePlus2,
@@ -29,13 +30,13 @@ import {
   CustomerInitialSelection,
   CustomersView,
 } from './components/CustomersView';
-import { SendToClearingSelection } from './components/DailyDepositScheduleWidget';
 import { DashboardView } from './components/DashboardView';
 import {
   DayBookView,
   ManualDayBookSubmission,
 } from './components/DayBookView';
 import { DocumentPreviewModal } from './components/DocumentPreviewModal';
+import { EodReportView } from './components/EodReportView';
 import {
   LetterAuditPayload,
   LettersCertificatesView,
@@ -43,7 +44,10 @@ import {
 import { OverdueReturnedChequeModal } from './components/OverdueReturnedChequeModal';
 import { PrintMemoView } from './components/PrintMemoView';
 import { RapidEntryView } from './components/RapidEntryView';
-import { RecoveryActionSubmission } from './components/RecoveryActionModal';
+import {
+  RecoveryActionModal,
+  RecoveryActionSubmission,
+} from './components/RecoveryActionModal';
 import {
   ChecklistFocusTarget,
   ChequeRecoveryPatch,
@@ -76,6 +80,10 @@ import {
   CustomerDocument,
   CustomerProfile,
   DayBookEntry,
+  EodBankSnapshot,
+  EodClosureRecord,
+  ReconciledStatementRecord,
+  RecoveryPaymentMode,
   RecoveryPaymentRecord,
   RecoveryStatus,
   ScheduledChequeStatus,
@@ -84,10 +92,19 @@ import {
   UserRole,
 } from './types/treasury';
 import {
+  daysDiffIso,
   getDefaultIndianBankHolidays,
   recalculateScheduleDates,
+  resolveEffectiveWorkingDate,
   toIsoDate,
 } from './utils/bankHolidays';
+import {
+  deleteScheduleDraftChequesFromCompany,
+  deferScheduledChequeInCompany,
+  holdScheduledChequeInCompany,
+  syncAllSchedulesToDraftBatches,
+  syncSingleScheduleToDraftBatches,
+} from './utils/scheduleAutoBatch';
 import {
   buildCustomerDirectory,
   getCustomerKey,
@@ -108,6 +125,7 @@ import {
 type ActiveModule =
   | 'dashboard'
   | 'day-book'
+  | 'eod-report'
   | 'entry'
   | 'schedules'
   | 'customers'
@@ -128,11 +146,200 @@ function createAuditEntry(
   };
 }
 
+function applyBounceSideEffectsToCompany(params: {
+  comp: CompanyWorkspace;
+  cheques: ChequeEntry[];
+  bouncedCheques: ChequeEntry[];
+  now: string;
+  actor: string;
+}): {
+  cheques: ChequeEntry[];
+  customers: CustomerProfile[];
+  chequeSchedules: CustomerChequeSchedule[];
+  logs: SystemAuditLogEntry[];
+} {
+  const { comp, cheques, bouncedCheques, now, actor } = params;
+  if (bouncedCheques.length === 0) {
+    return {
+      cheques,
+      customers: comp.customers || [],
+      chequeSchedules: comp.chequeSchedules || [],
+      logs: [],
+    };
+  }
+
+  const maxPres = comp.profile.maxPresentationsAllowed ?? 2;
+  const bouncedIds = new Set(bouncedCheques.map((b) => b.id));
+  const nextCheques = cheques.map((c) => {
+    if (!bouncedIds.has(c.id)) return c;
+    const presCount = c.presentationCount || 1;
+    return {
+      ...c,
+      hasBounceHistory: true,
+      maxPresentationsReached: presCount >= maxPres,
+    };
+  });
+
+  // Identify 1st-installment bounces (directly or via linked schedule item)
+  const scheduleItemDueMap = new Map<string, number>();
+  for (const sch of comp.chequeSchedules || []) {
+    for (let idx = 0; idx < (sch.cheques || []).length; idx++) {
+      const item = sch.cheques[idx];
+      const dueNo = item.dueNumber ?? idx + 1;
+      scheduleItemDueMap.set(item.id, dueNo);
+      if (item.clearingChequeId) {
+        scheduleItemDueMap.set(item.clearingChequeId, dueNo);
+      }
+    }
+  }
+
+  const firstDueBouncedByKey = new Map<string, ChequeEntry>();
+  const firstDueScheduleIds = new Set<string>();
+  for (const b of bouncedCheques) {
+    const inferredDue =
+      b.installmentNumber ??
+      (b.scheduleItemId ? scheduleItemDueMap.get(b.scheduleItemId) : undefined) ??
+      scheduleItemDueMap.get(b.id);
+    if (inferredDue === 1) {
+      const cKey = getCustomerKey(b.customerCode, b.partyName);
+      firstDueBouncedByKey.set(cKey, b);
+      if (b.scheduleId) firstDueScheduleIds.add(b.scheduleId);
+    }
+  }
+
+  let nextCustomers = [...(comp.customers || [])];
+  let nextSchedules = comp.chequeSchedules || [];
+  const logs: SystemAuditLogEntry[] = [];
+
+  if (firstDueBouncedByKey.size > 0) {
+    for (const [cKey, chq] of firstDueBouncedByKey.entries()) {
+      const existingIdx = nextCustomers.findIndex(
+        (cust) => getCustomerKey(cust.customerCode, cust.partyName) === cKey
+      );
+      const alreadyFlaggedForCheque =
+        existingIdx >= 0 &&
+        nextCustomers[existingIdx].firstDueBounceFlagged &&
+        nextCustomers[existingIdx].firstDueBounceChequeId === chq.id;
+
+      if (existingIdx >= 0) {
+        const cur = nextCustomers[existingIdx];
+        nextCustomers[existingIdx] = {
+          ...cur,
+          firstDueBounceFlagged: true,
+          firstDueBounceFlaggedAt: cur.firstDueBounceFlaggedAt || now,
+          firstDueBounceChequeId: chq.id,
+          firstDueRiskClearedAt: undefined,
+          riskTier: 'HIGH_RISK' as const,
+          updatedAt: now,
+        };
+      } else {
+        nextCustomers = [
+          {
+            id: `cust-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            partyName: chq.partyName,
+            customerCode: chq.customerCode || '',
+            mobileNumber: '',
+            firstDueBounceFlagged: true,
+            firstDueBounceFlaggedAt: now,
+            firstDueBounceChequeId: chq.id,
+            riskTier: 'HIGH_RISK' as const,
+            updatedAt: now,
+          },
+          ...nextCustomers,
+        ];
+      }
+
+      if (!alreadyFlaggedForCheque) {
+        logs.push(
+          createAuditEntry({
+            timestamp: now,
+            companyId: comp.id,
+            companyName: comp.profile.companyName,
+            chequeId: chq.id,
+            chequeNumber: chq.chequeNumber,
+            customerKey: cKey,
+            customerName: chq.partyName,
+            actionType: 'FIRST_DUE_BOUNCE_FLAGGED',
+            actor,
+            description: `Auto-flagged ${chq.partyName} as HIGH RISK (1ST DUE BOUNCED) after Installment #1 cheque #${chq.chequeNumber} bounced.`,
+            newValue: '1ST DUE BOUNCED',
+          })
+        );
+      }
+    }
+
+    nextSchedules = nextSchedules.map((sch) => {
+      const sKey = getCustomerKey(sch.customerCode, sch.customerName);
+      if (!firstDueBouncedByKey.has(sKey) && !firstDueScheduleIds.has(sch.id)) {
+        return sch;
+      }
+      return {
+        ...sch,
+        cheques: (sch.cheques || []).map((item) =>
+          item.status === 'Scheduled' || item.status === 'ON_HOLD_NETBANKING'
+            ? { ...item, isFirstDueRiskFlagged: true }
+            : item
+        ),
+      };
+    });
+  }
+
+  return {
+    cheques: nextCheques,
+    customers: nextCustomers,
+    chequeSchedules: nextSchedules,
+    logs,
+  };
+}
+
 export default function App() {
-  const [state, setState] = useState<TreasuryState>(() => loadTreasuryState());
+  const [state, setState] = useState<TreasuryState>(() => {
+    const loaded = loadTreasuryState();
+    const now = new Date().toISOString();
+    let changed = false;
+    const extraLogs: SystemAuditLogEntry[] = [];
+
+    const normalizedCompanies = loaded.companies.map((comp) => {
+      const hasUnbatched = (comp.chequeSchedules || []).some((sch) =>
+        (sch.cheques || []).some((item) => item.status === 'Scheduled')
+      );
+      if (!hasUnbatched) return comp;
+      changed = true;
+      const actor =
+        comp.profile.defaultMaker ||
+        comp.profile.defaultChecker ||
+        'Treasury Auto-Batch';
+      const synced = syncAllSchedulesToDraftBatches({
+        company: comp,
+        holidays: comp.bankHolidays || [],
+        now,
+        actor,
+        reasonLabel: 'Startup PDC Schedule Auto-Sync',
+      });
+      extraLogs.push(...synced.logs);
+      return {
+        ...comp,
+        batches: synced.batches,
+        cheques: synced.cheques,
+        chequeSchedules: synced.chequeSchedules,
+        activeBatchId: synced.activeBatchId,
+      };
+    });
+
+    if (!changed) return loaded;
+    return {
+      ...loaded,
+      companies: normalizedCompanies,
+      auditLogs: [...extraLogs, ...(loaded.auditLogs || [])],
+    };
+  });
   const [activeModule, setActiveModule] = useState<ActiveModule>('dashboard');
   const [returnAckScope, setReturnAckScope] = useState<'active' | 'all'>('active');
   const [editingCheque, setEditingCheque] = useState<ChequeEntry | null>(null);
+  const [eodRecoveryTarget, setEodRecoveryTarget] = useState<{
+    companyId: string;
+    cheque: ChequeEntry;
+  } | null>(null);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [showAddCompanyModal, setShowAddCompanyModal] = useState(false);
   const [showBankHolidayDrawer, setShowBankHolidayDrawer] = useState(false);
@@ -729,6 +936,37 @@ export default function App() {
           );
         }
 
+        const updatedChequesList = targetComp.cheques.map((c) =>
+          c.id === existingId
+            ? {
+                ...c,
+                ...payload,
+                hasBounceHistory:
+                  payload.status === 'Returned / Bounced'
+                    ? true
+                    : c.hasBounceHistory,
+                returnUpdatedTimestamp:
+                  payload.status === 'Returned / Bounced'
+                    ? c.status !== 'Returned / Bounced' ||
+                      !c.returnUpdatedTimestamp
+                      ? now
+                      : c.returnUpdatedTimestamp
+                    : c.returnUpdatedTimestamp,
+                updatedAt: now,
+              }
+            : c
+        );
+        const bouncedEdited = updatedChequesList.filter(
+          (c) => c.id === existingId && c.status === 'Returned / Bounced'
+        );
+        const sideEffects = applyBounceSideEffectsToCompany({
+          comp: targetComp,
+          cheques: updatedChequesList,
+          bouncedCheques: bouncedEdited,
+          now,
+          actor,
+        });
+
         return {
           ...prev,
           companies: prev.companies.map((comp) =>
@@ -736,29 +974,18 @@ export default function App() {
               ? comp
               : {
                   ...comp,
-                  cheques: comp.cheques.map((c) =>
-                    c.id === existingId
-                      ? {
-                          ...c,
-                          ...payload,
-                          returnUpdatedTimestamp:
-                            payload.status === 'Returned / Bounced'
-                              ? c.status !== 'Returned / Bounced' ||
-                                !c.returnUpdatedTimestamp
-                                ? now
-                                : c.returnUpdatedTimestamp
-                              : c.returnUpdatedTimestamp,
-                          updatedAt: now,
-                        }
-                      : c
-                  ),
+                  cheques: sideEffects.cheques,
+                  customers: sideEffects.customers,
+                  chequeSchedules: sideEffects.chequeSchedules,
                 }
           ),
-          auditLogs: [...newLogs, ...(prev.auditLogs || [])],
+          auditLogs: [...sideEffects.logs, ...newLogs, ...(prev.auditLogs || [])],
         };
       } else {
         const newCheque: ChequeEntry = {
           ...payload,
+          hasBounceHistory:
+            payload.status === 'Returned / Bounced' ? true : undefined,
           returnUpdatedTimestamp:
             payload.status === 'Returned / Bounced' ? now : undefined,
           id: `chq-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -778,6 +1005,15 @@ export default function App() {
           description: `Added cheque #${newCheque.chequeNumber} (${newCheque.partyName}, ${formatINR(newCheque.amount)}) to batch ${targetBatch?.batchRef || ''}.`,
           newValue: newCheque.status,
         });
+        const nextChequesList = [...targetComp.cheques, newCheque];
+        const sideEffects = applyBounceSideEffectsToCompany({
+          comp: targetComp,
+          cheques: nextChequesList,
+          bouncedCheques:
+            newCheque.status === 'Returned / Bounced' ? [newCheque] : [],
+          now,
+          actor,
+        });
         return {
           ...prev,
           companies: prev.companies.map((comp) =>
@@ -785,10 +1021,12 @@ export default function App() {
               ? comp
               : {
                   ...comp,
-                  cheques: [...comp.cheques, newCheque],
+                  cheques: sideEffects.cheques,
+                  customers: sideEffects.customers,
+                  chequeSchedules: sideEffects.chequeSchedules,
                 }
           ),
-          auditLogs: [log, ...(prev.auditLogs || [])],
+          auditLogs: [...sideEffects.logs, log, ...(prev.auditLogs || [])],
         };
       }
     });
@@ -849,9 +1087,12 @@ export default function App() {
             c.status !== 'Returned / Bounced' || !c.returnUpdatedTimestamp
               ? now
               : c.returnUpdatedTimestamp;
+          const maxPres = targetComp.profile.maxPresentationsAllowed ?? 2;
           return {
             ...c,
             status,
+            hasBounceHistory: true,
+            maxPresentationsReached: (c.presentationCount || 1) >= maxPres,
             bounceReason: bounceData ? bounceData.bounceReason : c.bounceReason,
             penaltyAmount: bounceData
               ? bounceData.penaltyAmount
@@ -891,7 +1132,7 @@ export default function App() {
           : null;
 
       const updatedIdSet = new Set(chequeIds);
-      const nextChequeSchedules = linkedStatus
+      const baseNextSchedules = linkedStatus
         ? (targetComp.chequeSchedules || []).map((sch) => ({
             ...sch,
             cheques: (sch.cheques || []).map((item) =>
@@ -901,6 +1142,20 @@ export default function App() {
             ),
           }))
         : targetComp.chequeSchedules;
+
+      const sideEffects = applyBounceSideEffectsToCompany({
+        comp: {
+          ...targetComp,
+          chequeSchedules: baseNextSchedules,
+        },
+        cheques: nextCheques,
+        bouncedCheques:
+          status === 'Returned / Bounced'
+            ? nextCheques.filter((c) => updatedIdSet.has(c.id))
+            : [],
+        now,
+        actor,
+      });
 
       const autoDayBookEntries: DayBookEntry[] = [];
       for (const c of targetComp.cheques) {
@@ -1005,15 +1260,16 @@ export default function App() {
           comp.id === targetComp.id
             ? {
                 ...comp,
-                cheques: nextCheques,
-                chequeSchedules: nextChequeSchedules,
+                cheques: sideEffects.cheques,
+                customers: sideEffects.customers,
+                chequeSchedules: sideEffects.chequeSchedules,
                 dayBookEntries: mergedDayBook,
               }
             : comp
         ),
         auditLogs:
-          newLogs.length > 0
-            ? [...newLogs, ...(prev.auditLogs || [])]
+          newLogs.length > 0 || sideEffects.logs.length > 0
+            ? [...sideEffects.logs, ...newLogs, ...(prev.auditLogs || [])]
             : prev.auditLogs,
       };
     });
@@ -1023,6 +1279,9 @@ export default function App() {
     const {
       bankAccountId,
       fileName,
+      fileHash,
+      statementStartDate,
+      statementEndDate,
       chequeUpdates,
       otherTransactions,
       statementOpeningBalance,
@@ -1034,7 +1293,8 @@ export default function App() {
     if (
       chequeUpdates.length === 0 &&
       otherTransactions.length === 0 &&
-      statementClosingBalance === undefined
+      statementClosingBalance === undefined &&
+      !fileHash
     ) {
       return;
     }
@@ -1081,7 +1341,8 @@ export default function App() {
         if (
           targetStatus === 'Cleared' &&
           (c.status === 'Returned / Bounced' ||
-            c.status === 'Settled / Recovered')
+            c.status === 'Settled / Recovered' ||
+            c.status === 'RECEIVED_VIA_NETBANKING')
         ) {
           return c;
         }
@@ -1279,9 +1540,12 @@ export default function App() {
 
         reconciledStatusByChequeId.set(c.id, 'Returned / Bounced');
 
+        const maxPres = targetComp.profile.maxPresentationsAllowed ?? 2;
         return {
           ...c,
           status: 'Returned / Bounced' as ChequeStatus,
+          hasBounceHistory: true,
+          maxPresentationsReached: (c.presentationCount || 1) >= maxPres,
           bounceReason: reason,
           bouncedDate: retDate,
           returnUpdatedTimestamp:
@@ -1436,7 +1700,7 @@ export default function App() {
         },
       });
 
-      const nextChequeSchedules =
+      const baseSchedulesAfterReconcile =
         reconciledStatusByChequeId.size > 0
           ? (targetComp.chequeSchedules || []).map((sch) => ({
               ...sch,
@@ -1449,6 +1713,45 @@ export default function App() {
             }))
           : targetComp.chequeSchedules;
 
+      const reconciledBouncedCheques = nextCheques.filter(
+        (c) => reconciledStatusByChequeId.get(c.id) === 'Returned / Bounced'
+      );
+      const bounceEffects = applyBounceSideEffectsToCompany({
+        comp: {
+          ...targetComp,
+          chequeSchedules: baseSchedulesAfterReconcile || [],
+        },
+        cheques: nextCheques,
+        bouncedCheques: reconciledBouncedCheques,
+        now,
+        actor: `${actor} (Auto-Reconciliation)`,
+      });
+
+      const existingStatements = targetComp.reconciledStatements || [];
+      const nextStatements: ReconciledStatementRecord[] =
+        fileHash &&
+        !existingStatements.some(
+          (s) =>
+            s.fileHash === fileHash &&
+            s.companyBankAccountId === resolvedBankId
+        )
+          ? [
+              {
+                id: `stmt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                companyBankAccountId: resolvedBankId,
+                fileName,
+                fileHash,
+                uploadedAt: now,
+                uploadedBy: actor,
+                statementStartDate,
+                statementEndDate,
+                openingBalance: statementOpeningBalance,
+                closingBalance: statementClosingBalance,
+              },
+              ...existingStatements,
+            ]
+          : existingStatements;
+
       return {
         ...prev,
         companies: prev.companies.map((comp) =>
@@ -1456,14 +1759,21 @@ export default function App() {
             ? {
                 ...comp,
                 bankAccounts: nextBankAccounts,
-                cheques: nextCheques,
+                cheques: bounceEffects.cheques,
+                customers: bounceEffects.customers,
                 batches: nextBatches,
-                chequeSchedules: nextChequeSchedules,
+                chequeSchedules: bounceEffects.chequeSchedules,
                 dayBookEntries: dayBookMerge.entries,
+                reconciledStatements: nextStatements,
               }
             : comp
         ),
-        auditLogs: [uploadSummaryLog, ...newLogs, ...(prev.auditLogs || [])],
+        auditLogs: [
+          uploadSummaryLog,
+          ...bounceEffects.logs,
+          ...newLogs,
+          ...(prev.auditLogs || []),
+        ],
       };
     });
   };
@@ -1587,8 +1897,12 @@ export default function App() {
     bankNames: string;
     batchId?: string;
     batchRef?: string;
+    includeChequeNumber?: boolean;
+    filename?: string;
   }) => {
     const now = new Date().toISOString();
+    const chqNoMode =
+      details.includeChequeNumber === false ? 'WITHOUT_CHQ_NO' : 'WITH_CHQ_NO';
     setState((prev) => {
       const targetComp =
         prev.companies.find((c) => c.id === prev.activeCompanyId) ||
@@ -1597,24 +1911,163 @@ export default function App() {
         details.kind === 'PDF_DOWNLOADED'
           ? 'Downloaded A4 PDF'
           : 'Sent to Printer';
+      const actor =
+        currentUserRole === 'Admin'
+          ? `${targetComp.profile.defaultChecker || 'Treasury Admin'} (Admin)`
+          : `${targetComp.profile.defaultMaker || 'Treasury Executive'} (Maker)`;
       const log = createAuditEntry({
         timestamp: now,
         companyId: targetComp.id,
         companyName: targetComp.profile.companyName,
         batchId: details.batchId,
         batchRef: details.batchRef,
+        documentTitle: details.filename,
         actionType: 'RETURN_ACK_GENERATED',
-        actor: targetComp.profile.defaultMaker || 'Treasury Executive',
-        description: `${actionLabel} Return Cheque Acknowledgement Letter for ${details.chequeIds.length} returned cheque${
+        actor,
+        description: `${actionLabel} Return Cheque Acknowledgement Letter [${chqNoMode}] for ${details.chequeIds.length} returned cheque${
           details.chequeIds.length === 1 ? '' : 's'
         } (${details.bankNames}).`,
+        newValue: chqNoMode,
         metadata: {
           chequeCount: details.chequeIds.length,
           mode: details.kind,
+          chqNoMode,
+          ...(details.filename ? { filename: details.filename } : {}),
         },
       });
       return {
         ...prev,
+        auditLogs: [log, ...(prev.auditLogs || [])],
+      };
+    });
+  };
+
+  const handleLogPdfExport = (details: {
+    documentType: string;
+    exportChannel: 'PDF_DOWNLOADED' | 'PRINTED';
+    includeChequeNumber: boolean;
+    filename?: string;
+    batchId?: string;
+    batchRef?: string;
+    customerName?: string;
+    itemCount?: number;
+  }) => {
+    const now = new Date().toISOString();
+    const chqNoMode = details.includeChequeNumber
+      ? 'WITH_CHQ_NO'
+      : 'WITHOUT_CHQ_NO';
+    setState((prev) => {
+      const targetComp =
+        prev.companies.find((c) => c.id === prev.activeCompanyId) ||
+        prev.companies[0];
+      const actor =
+        currentUserRole === 'Admin'
+          ? `${targetComp.profile.defaultChecker || 'Treasury Admin'} (Admin)`
+          : `${targetComp.profile.defaultMaker || 'Treasury Executive'} (Maker)`;
+      const verb =
+        details.exportChannel === 'PDF_DOWNLOADED'
+          ? 'Exported PDF'
+          : 'Sent to Browser Print';
+      const log = createAuditEntry({
+        timestamp: now,
+        companyId: targetComp.id,
+        companyName: targetComp.profile.companyName,
+        batchId: details.batchId,
+        batchRef: details.batchRef,
+        customerName: details.customerName,
+        documentTitle: details.filename || details.documentType,
+        actionType: 'PDF_EXPORTED',
+        actor,
+        description: `${verb}: ${details.documentType}${
+          details.filename ? ` (${details.filename})` : ''
+        } [${chqNoMode}${
+          details.itemCount !== undefined
+            ? ` · ${details.itemCount} item(s)`
+            : ''
+        }].`,
+        newValue: chqNoMode,
+        metadata: {
+          chqNoMode,
+          documentType: details.documentType,
+          exportChannel: details.exportChannel,
+          ...(details.filename ? { filename: details.filename } : {}),
+          ...(details.itemCount !== undefined
+            ? { itemCount: details.itemCount }
+            : {}),
+        },
+      });
+      return {
+        ...prev,
+        auditLogs: [log, ...(prev.auditLogs || [])],
+      };
+    });
+  };
+
+  const handleCloseAndLockEod = (payload: {
+    eodDate: string;
+    dateFrom: string;
+    dateTo: string;
+    remarks: string;
+    filteredTransactionCount: number;
+    filteredTotalAmount: number;
+    bankSnapshots: EodBankSnapshot[];
+  }) => {
+    if (currentUserRole !== 'Admin') return;
+    const now = new Date().toISOString();
+    setState((prev) => {
+      const targetComp =
+        prev.companies.find((c) => c.id === prev.activeCompanyId) ||
+        prev.companies[0];
+      const actor = `${
+        targetComp.profile.defaultChecker || 'Treasury Admin'
+      } (Admin)`;
+      const closure: EodClosureRecord = {
+        id: `eod-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        eodDate: payload.eodDate,
+        dateFrom: payload.dateFrom,
+        dateTo: payload.dateTo,
+        closedAt: now,
+        closedBy: actor,
+        remarks: payload.remarks,
+        filteredTransactionCount: payload.filteredTransactionCount,
+        filteredTotalAmount: payload.filteredTotalAmount,
+        bankSnapshots: payload.bankSnapshots,
+      };
+      const periodLabel =
+        payload.dateFrom === payload.dateTo
+          ? formatIndianDate(payload.dateFrom)
+          : `${formatIndianDate(payload.dateFrom)} - ${formatIndianDate(payload.dateTo)}`;
+      const bankSummaryText = payload.bankSnapshots
+        .map(
+          (b) => `${b.accountName}: ${formatINR(b.systemClosingBalance)}`
+        )
+        .join(' | ');
+      const log = createAuditEntry({
+        timestamp: now,
+        companyId: targetComp.id,
+        companyName: targetComp.profile.companyName,
+        actionType: 'EOD_REPORT_CLOSED',
+        actor,
+        description: `Closed & Locked EOD Report for ${periodLabel} (${payload.filteredTransactionCount} txns, ${formatINR(payload.filteredTotalAmount)}). Closing Balances: ${bankSummaryText}. Remarks: ${payload.remarks}`,
+        newValue: `LOCKED (${periodLabel})`,
+        metadata: {
+          eodDate: payload.eodDate,
+          dateFrom: payload.dateFrom,
+          dateTo: payload.dateTo,
+          filteredTransactionCount: payload.filteredTransactionCount,
+          filteredTotalAmount: payload.filteredTotalAmount,
+        },
+      });
+      return {
+        ...prev,
+        companies: prev.companies.map((comp) =>
+          comp.id !== targetComp.id
+            ? comp
+            : {
+                ...comp,
+                eodClosures: [closure, ...(comp.eodClosures || [])],
+              }
+        ),
         auditLogs: [log, ...(prev.auditLogs || [])],
       };
     });
@@ -1777,6 +2230,21 @@ export default function App() {
           if (found) return found;
         }
         const depDate = depositDate || today;
+        const resolvedBank =
+          bankAccountId ||
+          oldCheque.companyBankAccountId ||
+          targetComp.bankAccounts[0]?.id ||
+          '';
+        const existingDraftForDate = nextBatches.find(
+          (b) =>
+            !b.isLocked &&
+            (b.status || 'Draft') === 'Draft' &&
+            b.depositDate === depDate &&
+            (b.companyBankAccountId || '') === (resolvedBank || '')
+        );
+        if (existingDraftForDate) {
+          return existingDraftForDate;
+        }
         const seq =
           nextBatches.length +
           (targetComp.id === 'comp-bharat-precision' ? 42 : 1);
@@ -1784,11 +2252,7 @@ export default function App() {
           id: `batch-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
           batchRef: generateBatchRef(depDate, seq),
           depositDate: depDate,
-          companyBankAccountId:
-            bankAccountId ||
-            oldCheque.companyBankAccountId ||
-            targetComp.bankAccounts[0]?.id ||
-            '',
+          companyBankAccountId: resolvedBank,
           makerName: targetComp.profile.defaultMaker,
           checkerName: targetComp.profile.defaultChecker,
           status: 'Draft',
@@ -1839,22 +2303,123 @@ export default function App() {
         return [...existing, newRecord];
       };
 
+      let nextSchedules = targetComp.chequeSchedules || [];
+      let nextDayBook = targetComp.dayBookEntries || [];
+
       if (
         submission.choice === 'NEFT_RTGS_UPI' ||
         submission.choice === 'CASH'
       ) {
-        const modeLabel =
-          submission.choice === 'CASH' ? 'Cash' : 'NEFT / RTGS / UPI';
+        const paymentMode: RecoveryPaymentMode =
+          submission.paymentMode ||
+          (submission.choice === 'CASH' ? 'Cash' : 'NEFT');
+        const receivingBankId =
+          submission.receivingBankAccountId ||
+          (paymentMode === 'Cash'
+            ? 'CASH'
+            : oldCheque.companyBankAccountId ||
+              targetComp.bankAccounts.find((b) => b.isDefault)?.id ||
+              targetComp.bankAccounts[0]?.id ||
+              'CASH');
+        const cleanUtr = (submission.refNumber || '').trim();
+
+        // Guard unique UTR for digital payments
+        if (paymentMode !== 'Cash' && cleanUtr) {
+          const dupInRecovery = targetComp.cheques.some((ch) =>
+            (ch.recoveryPayments || []).some(
+              (p) =>
+                p.mode !== 'Cash' &&
+                p.refNumber?.trim().toUpperCase() === cleanUtr.toUpperCase()
+            )
+          );
+          const dupInDayBook = (targetComp.dayBookEntries || []).some(
+            (db) => db.refNo?.trim().toUpperCase() === cleanUtr.toUpperCase()
+          );
+          if (dupInRecovery || dupInDayBook) {
+            return prev;
+          }
+        }
+
+        const principalAmt = submission.receivedAmount;
+        const penaltyAmt = submission.bounceChargesCollected || 0;
+
+        // Post separate Day Book CR entries for Principal & Penalty
+        const incomingDayBook: DayBookEntry[] = [];
+        const principalEntryId = `db-nbr-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+        const principalNarr = `Bounce Recovery (${paymentMode}${cleanUtr ? ` UTR ${cleanUtr}` : ''}) — Chq #${oldCheque.chequeNumber} (${oldCheque.partyName})`;
+        incomingDayBook.push({
+          id: principalEntryId,
+          companyBankAccountId: receivingBankId,
+          txDate: submission.paymentDate,
+          voucherType: 'Receipt',
+          direction: 'CR',
+          amount: principalAmt,
+          partyName: oldCheque.partyName,
+          narration: principalNarr,
+          refNo: cleanUtr || oldCheque.chequeNumber,
+          source:
+            paymentMode === 'Cash'
+              ? 'BOUNCE_RECOVERY_CASH'
+              : 'BOUNCE_RECOVERY_NETBANKING',
+          linkedChequeId: oldCheque.id,
+          linkedChequeNumber: oldCheque.chequeNumber,
+          dedupeKey: `${buildDayBookDedupeKey({
+            companyBankAccountId: receivingBankId,
+            txDate: submission.paymentDate,
+            amount: principalAmt,
+            direction: 'CR',
+            narration: principalNarr,
+          })}|${cleanUtr || principalEntryId}`,
+          createdAt: now,
+          createdBy: actor,
+        });
+
+        let penaltyEntryId: string | undefined;
+        if (penaltyAmt > 0) {
+          penaltyEntryId = `db-nbp-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+          const penaltyNarr = `Bounce Penalty Collected (${paymentMode}${cleanUtr ? ` UTR ${cleanUtr}` : ''}) — Chq #${oldCheque.chequeNumber} (${oldCheque.partyName})`;
+          incomingDayBook.push({
+            id: penaltyEntryId,
+            companyBankAccountId: receivingBankId,
+            txDate: submission.paymentDate,
+            voucherType: 'Receipt',
+            direction: 'CR',
+            amount: penaltyAmt,
+            partyName: oldCheque.partyName,
+            narration: penaltyNarr,
+            refNo: cleanUtr || oldCheque.chequeNumber,
+            source: 'BOUNCE_PENALTY_RECOVERY',
+            linkedChequeId: oldCheque.id,
+            linkedChequeNumber: oldCheque.chequeNumber,
+            dedupeKey: `${buildDayBookDedupeKey({
+              companyBankAccountId: receivingBankId,
+              txDate: submission.paymentDate,
+              amount: penaltyAmt,
+              direction: 'CR',
+              narration: penaltyNarr,
+            })}|${cleanUtr || penaltyEntryId}`,
+            createdAt: now,
+            createdBy: actor,
+          });
+        }
+
+        nextDayBook = appendDeduplicatedDayBookEntries(
+          nextDayBook,
+          incomingDayBook
+        ).entries;
+
         const payRecord: RecoveryPaymentRecord = {
           id: `pay-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-          mode: modeLabel,
-          refNumber: submission.refNumber,
+          mode: paymentMode,
+          refNumber: cleanUtr || `CASH-${oldCheque.chequeNumber}`,
+          receivingBankAccountId: receivingBankId,
           paymentDate: submission.paymentDate,
-          amount: submission.receivedAmount,
-          bounceChargesCollected:
-            submission.bounceChargesCollected > 0
-              ? submission.bounceChargesCollected
-              : undefined,
+          amount: principalAmt,
+          principalAmount: principalAmt,
+          penaltyAmount: penaltyAmt > 0 ? penaltyAmt : undefined,
+          bounceChargesCollected: penaltyAmt > 0 ? penaltyAmt : undefined,
+          dayBookPrincipalId: principalEntryId,
+          dayBookPenaltyId: penaltyEntryId,
           remarks: submission.remarks,
           recordedAt: now,
         };
@@ -1865,8 +2430,7 @@ export default function App() {
         );
         const remainingBal = Math.max(0, oldCheque.amount - totalPaid);
         const totalCharges =
-          (oldCheque.bounceChargesCollected ?? 0) +
-          submission.bounceChargesCollected;
+          (oldCheque.bounceChargesCollected ?? 0) + penaltyAmt;
         const recoveryStatus: RecoveryStatus =
           remainingBal === 0
             ? 'Recovered / Settled'
@@ -1874,18 +2438,28 @@ export default function App() {
             ? 'Partially Recovered'
             : 'Unrecovered';
 
+        const nextChequeStatus: ChequeStatus =
+          remainingBal === 0
+            ? 'RECEIVED_VIA_NETBANKING'
+            : 'Settled / Recovered';
+
         nextCheques = nextCheques.map((c) =>
           c.id !== chequeId
             ? c
             : {
                 ...c,
-                status: 'Settled / Recovered' as ChequeStatus,
+                status: nextChequeStatus,
+                hasBounceHistory: true,
                 recoveryStatus,
                 recoveredAmount: totalPaid,
+                penaltyRecoveredAmount:
+                  totalCharges > 0 ? totalCharges : c.penaltyRecoveredAmount,
                 recoveryDate: submission.paymentDate,
-                recoveryMode: modeLabel,
-                recoveryRef: submission.refNumber,
+                recoveryMode: paymentMode,
+                recoveryRef: payRecord.refNumber,
                 recoveryPayments: updatedPayments,
+                settledAt: remainingBal === 0 ? now : c.settledAt,
+                settledViaMode: paymentMode,
                 bounceChargesCollected:
                   totalCharges > 0 ? totalCharges : c.bounceChargesCollected,
                 bankCollectionStatus:
@@ -1902,6 +2476,26 @@ export default function App() {
               }
         );
 
+        if (remainingBal === 0) {
+          nextSchedules = nextSchedules.map((sch) => ({
+            ...sch,
+            cheques: (sch.cheques || []).map((item) =>
+              item.clearingChequeId === oldCheque.id ||
+              (oldCheque.scheduleItemId && item.id === oldCheque.scheduleItemId)
+                ? {
+                    ...item,
+                    status: 'RECEIVED_VIA_NETBANKING' as ScheduledChequeStatus,
+                    settlementMode: paymentMode,
+                    settlementUtr: payRecord.refNumber,
+                    settlementDate: submission.paymentDate,
+                    settlementBankAccountId: receivingBankId,
+                    settlementDayBookId: principalEntryId,
+                  }
+                : item
+            ),
+          }));
+        }
+
         newLogs.push(
           createAuditEntry({
             timestamp: now,
@@ -1911,18 +2505,13 @@ export default function App() {
             batchRef: sourceBatch?.batchRef,
             chequeId: oldCheque.id,
             chequeNumber: oldCheque.chequeNumber,
-            actionType: 'RECOVERY_UPDATED',
+            actionType: 'BOUNCE_SETTLED_VIA_NETBANKING',
             actor,
-            description: `Recorded ${modeLabel} recovery of ${formatINR(submission.receivedAmount)} (Ref: ${submission.refNumber}) on cheque #${oldCheque.chequeNumber} (${oldCheque.partyName}). Paid: ${formatINR(totalPaid)} / Balance: ${formatINR(remainingBal)}${
-              submission.bounceChargesCollected > 0
-                ? `; Bounce Charges Collected: ${formatINR(submission.bounceChargesCollected)}`
-                : ''
-            }.`,
+            description: `Marked bounced cheque #${oldCheque.chequeNumber} (${oldCheque.partyName}) as ${nextChequeStatus} via ${paymentMode} (Ref: ${payRecord.refNumber}): Principal ${formatINR(principalAmt)}${
+              penaltyAmt > 0 ? ` + Penalty ${formatINR(penaltyAmt)}` : ''
+            }. Paid ${formatINR(totalPaid)} / Bal ${formatINR(remainingBal)}. Bounce history preserved & Day Book CR posted.`,
             oldValue: oldCheque.status,
-            newValue:
-              remainingBal === 0
-                ? 'Settled / Recovered'
-                : `Settled / Recovered (Partial · Bal ${formatINR(remainingBal)})`,
+            newValue: nextChequeStatus,
           })
         );
       } else if (submission.choice === 'REPLACEMENT_CHEQUE') {
@@ -1954,6 +2543,9 @@ export default function App() {
             amount: submission.amount,
             status: 'Draft',
             presentationCount: 1,
+            scheduleId: oldCheque.scheduleId,
+            scheduleItemId: oldCheque.scheduleItemId,
+            installmentNumber: oldCheque.installmentNumber,
             replacesChequeId: oldCheque.id,
             replacesChequeNumber: oldCheque.chequeNumber,
             remarks:
@@ -2011,6 +2603,7 @@ export default function App() {
             : {
                 ...c,
                 status: 'Settled / Recovered' as ChequeStatus,
+                hasBounceHistory: true,
                 recoveryStatus,
                 recoveredAmount: totalPaid,
                 recoveryDate: submission.newChequeDate,
@@ -2049,14 +2642,30 @@ export default function App() {
           })
         );
       } else if (submission.choice === 'RE_PRESENT') {
-        // RE_PRESENT: 1-click Move to Re-Deposit
+        // Hard-lock check: presentation limit, 90-day stale check, or fatal bounce reason
+        const maxPres = targetComp.profile.maxPresentationsAllowed ?? 2;
+        const curPresCount = oldCheque.presentationCount || 1;
+        const targetDepDate =
+          submission.batchMode === 'existing' && submission.targetBatchId
+            ? nextBatches.find((b) => b.id === submission.targetBatchId)
+                ?.depositDate || today
+            : submission.newBatchDepositDate || today;
+        const isStale = daysDiffIso(targetDepDate, oldCheque.chequeDate) > 90;
+        const isFatalReason =
+          /account\s*closed|payment\s*stopped|stop\s*payment|signature|deceased|insolvent|frozen/i.test(
+            oldCheque.bounceReason || ''
+          );
+        if (curPresCount >= maxPres || isStale || isFatalReason) {
+          return prev;
+        }
+
         const targetBatch = resolveOrCreateBatch(
           submission.batchMode,
           submission.targetBatchId,
           submission.newBatchDepositDate,
           submission.newBatchBankAccountId
         );
-        const nextPresCount = (oldCheque.presentationCount || 1) + 1;
+        const nextPresCount = curPresCount + 1;
         const presSuffix =
           nextPresCount === 2 ? 'nd' : nextPresCount === 3 ? 'rd' : 'th';
         const clonedCheque: ChequeEntry = {
@@ -2076,6 +2685,12 @@ export default function App() {
           amount: oldCheque.amount,
           status: 'Draft',
           presentationCount: nextPresCount,
+          scheduleId: oldCheque.scheduleId,
+          scheduleItemId: oldCheque.scheduleItemId,
+          installmentNumber: oldCheque.installmentNumber,
+          hasBounceHistory: true,
+          rootChequeId: oldCheque.rootChequeId || oldCheque.id,
+          parentChequeId: oldCheque.id,
           reDepositedFromChequeId: oldCheque.id,
           remarks:
             submission.remarks ||
@@ -2091,6 +2706,7 @@ export default function App() {
               : {
                   ...c,
                   status: 'Re-Deposited' as ChequeStatus,
+                  hasBounceHistory: true,
                   reDepositedToBatchId: targetBatch.id,
                   reDepositedToBatchRef: targetBatch.batchRef,
                   reDepositedChequeId: clonedCheque.id,
@@ -2101,6 +2717,22 @@ export default function App() {
                 }
           )
           .concat(clonedCheque);
+
+        nextSchedules = nextSchedules.map((sch) => ({
+          ...sch,
+          cheques: (sch.cheques || []).map((item) =>
+            item.clearingChequeId === oldCheque.id ||
+            (oldCheque.scheduleItemId && item.id === oldCheque.scheduleItemId)
+              ? {
+                  ...item,
+                  status: 'In Clearing' as ScheduledChequeStatus,
+                  clearingBatchId: targetBatch.id,
+                  clearingBatchRef: targetBatch.batchRef,
+                  clearingChequeId: clonedCheque.id,
+                }
+              : item
+          ),
+        }));
 
         newLogs.push(
           createAuditEntry({
@@ -2145,6 +2777,8 @@ export default function App() {
                 ...comp,
                 batches: nextBatches,
                 cheques: nextCheques,
+                chequeSchedules: nextSchedules,
+                dayBookEntries: nextDayBook,
                 activeBatchId: nextActiveBatchId,
               }
         ),
@@ -2516,21 +3150,33 @@ export default function App() {
       );
 
       if (existing) {
-        const updated: CustomerChequeSchedule = {
+        const draftUpdated: CustomerChequeSchedule = {
           ...existing,
           ...payload,
           id: existing.id,
           createdAt: existing.createdAt,
           updatedAt: now,
         };
+        const synced = syncSingleScheduleToDraftBatches({
+          company: targetComp,
+          schedule: draftUpdated,
+          holidays: targetComp.bankHolidays || [],
+          now,
+          actor: currentActorName,
+          reasonLabel: `Schedule Update — ${draftUpdated.customerName}`,
+        });
         const log = createAuditEntry({
           timestamp: now,
           companyId: targetComp.id,
           companyName: targetComp.profile.companyName,
-          customerName: updated.customerName,
+          customerName: synced.schedule.customerName,
           actionType: 'SCHEDULE_UPDATED',
           actor: currentActorName,
-          description: `Updated PDC/EMI cheque schedule for ${updated.customerName} (${updated.loanRefNo}) — ${updated.cheques.length} cheques (${formatINR(totalVal)}).`,
+          description: `Updated PDC/EMI cheque schedule for ${synced.schedule.customerName} (${synced.schedule.loanRefNo}) — ${synced.schedule.cheques.length} cheques (${formatINR(totalVal)})${
+            synced.assignedCount > 0
+              ? `; auto-assigned ${synced.assignedCount} due(s) into bank Draft batches`
+              : ''
+          }.`,
         });
         return {
           ...prev,
@@ -2539,29 +3185,44 @@ export default function App() {
               ? comp
               : {
                   ...comp,
+                  batches: synced.batches,
+                  cheques: synced.cheques,
+                  activeBatchId: synced.activeBatchId,
                   chequeSchedules: existingSchedules.map((s) =>
-                    s.id === existing.id ? updated : s
+                    s.id === existing.id ? synced.schedule : s
                   ),
                 }
           ),
-          auditLogs: [log, ...(prev.auditLogs || [])],
+          auditLogs: [log, ...synced.logs, ...(prev.auditLogs || [])],
         };
       }
 
-      const created: CustomerChequeSchedule = {
+      const createdDraft: CustomerChequeSchedule = {
         ...payload,
         id: `sch-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         createdAt: now,
         updatedAt: now,
       };
+      const synced = syncSingleScheduleToDraftBatches({
+        company: targetComp,
+        schedule: createdDraft,
+        holidays: targetComp.bankHolidays || [],
+        now,
+        actor: currentActorName,
+        reasonLabel: `New Schedule — ${createdDraft.customerName}`,
+      });
       const log = createAuditEntry({
         timestamp: now,
         companyId: targetComp.id,
         companyName: targetComp.profile.companyName,
-        customerName: created.customerName,
+        customerName: synced.schedule.customerName,
         actionType: 'SCHEDULE_CREATED',
         actor: currentActorName,
-        description: `Created PDC/EMI cheque schedule for ${created.customerName} (${created.loanRefNo}) — ${created.cheques.length} cheques (${formatINR(totalVal)}).`,
+        description: `Created PDC/EMI cheque schedule for ${synced.schedule.customerName} (${synced.schedule.loanRefNo}) — ${synced.schedule.cheques.length} cheques (${formatINR(totalVal)})${
+          synced.assignedCount > 0
+            ? ` and auto-inserted ${synced.assignedCount} PDC(s) into holiday-adjusted bank Draft batches`
+            : ''
+        }.`,
       });
       return {
         ...prev,
@@ -2570,10 +3231,13 @@ export default function App() {
             ? comp
             : {
                 ...comp,
-                chequeSchedules: [created, ...existingSchedules],
+                batches: synced.batches,
+                cheques: synced.cheques,
+                activeBatchId: synced.activeBatchId,
+                chequeSchedules: [synced.schedule, ...existingSchedules],
               }
         ),
-        auditLogs: [log, ...(prev.auditLogs || [])],
+        auditLogs: [log, ...synced.logs, ...(prev.auditLogs || [])],
       };
     });
   };
@@ -2593,6 +3257,11 @@ export default function App() {
         void deleteDocumentBlob(doc.id);
       }
 
+      const cleaned = deleteScheduleDraftChequesFromCompany({
+        company: targetComp,
+        scheduleId,
+      });
+
       const log = createAuditEntry({
         timestamp: now,
         companyId: targetComp.id,
@@ -2600,7 +3269,7 @@ export default function App() {
         customerName: existing.customerName,
         actionType: 'SCHEDULE_DELETED',
         actor: currentActorName,
-        description: `Deleted PDC/EMI cheque schedule for ${existing.customerName} (${existing.loanRefNo}).`,
+        description: `Deleted PDC/EMI cheque schedule for ${existing.customerName} (${existing.loanRefNo}) and cleared unlocked Draft batch entries.`,
       });
 
       return {
@@ -2610,9 +3279,10 @@ export default function App() {
             ? comp
             : {
                 ...comp,
-                chequeSchedules: (comp.chequeSchedules || []).filter(
-                  (s) => s.id !== scheduleId
-                ),
+                batches: cleaned.batches,
+                cheques: cleaned.cheques,
+                activeBatchId: cleaned.activeBatchId,
+                chequeSchedules: cleaned.chequeSchedules,
               }
         ),
         auditLogs: [log, ...(prev.auditLogs || [])],
@@ -2643,17 +3313,24 @@ export default function App() {
               idx === existsIdx ? nextHoliday : h
             )
           : [...currentHolidays, nextHoliday];
-      const nextSchedules = recalculateScheduleDates(
+      const recalcSchedules = recalculateScheduleDates(
         targetComp.chequeSchedules || [],
         nextHolidays
       );
+      const synced = syncAllSchedulesToDraftBatches({
+        company: { ...targetComp, chequeSchedules: recalcSchedules },
+        holidays: nextHolidays,
+        now,
+        actor: currentActorName,
+        reasonLabel: `Bank Holiday Update (${holiday.name})`,
+      });
       const log = createAuditEntry({
         timestamp: now,
         companyId: targetComp.id,
         companyName: targetComp.profile.companyName,
         actionType: 'BANK_HOLIDAY_UPDATED',
         actor: currentActorName,
-        description: `Added bank holiday "${holiday.name}" (${formatIndianDate(holiday.date)}) and recalculated pending scheduled cheque dates.`,
+        description: `Added bank holiday "${holiday.name}" (${formatIndianDate(holiday.date)}) and shifted Draft clearing batches accordingly.`,
       });
       return {
         ...prev,
@@ -2663,10 +3340,13 @@ export default function App() {
             : {
                 ...comp,
                 bankHolidays: nextHolidays,
-                chequeSchedules: nextSchedules,
+                batches: synced.batches,
+                cheques: synced.cheques,
+                activeBatchId: synced.activeBatchId,
+                chequeSchedules: synced.chequeSchedules,
               }
         ),
-        auditLogs: [log, ...(prev.auditLogs || [])],
+        auditLogs: [log, ...synced.logs, ...(prev.auditLogs || [])],
       };
     });
   };
@@ -2684,17 +3364,24 @@ export default function App() {
       const nextHolidays = (targetComp.bankHolidays || []).filter(
         (h) => h.id !== holidayId
       );
-      const nextSchedules = recalculateScheduleDates(
+      const recalcSchedules = recalculateScheduleDates(
         targetComp.chequeSchedules || [],
         nextHolidays
       );
+      const synced = syncAllSchedulesToDraftBatches({
+        company: { ...targetComp, chequeSchedules: recalcSchedules },
+        holidays: nextHolidays,
+        now,
+        actor: currentActorName,
+        reasonLabel: `Bank Holiday Removed (${targetHol.name})`,
+      });
       const log = createAuditEntry({
         timestamp: now,
         companyId: targetComp.id,
         companyName: targetComp.profile.companyName,
         actionType: 'BANK_HOLIDAY_UPDATED',
         actor: currentActorName,
-        description: `Removed bank holiday "${targetHol.name}" (${formatIndianDate(targetHol.date)}) and recalculated pending scheduled cheque dates.`,
+        description: `Removed bank holiday "${targetHol.name}" (${formatIndianDate(targetHol.date)}) and recalculated Draft clearing batches.`,
       });
       return {
         ...prev,
@@ -2704,10 +3391,13 @@ export default function App() {
             : {
                 ...comp,
                 bankHolidays: nextHolidays,
-                chequeSchedules: nextSchedules,
+                batches: synced.batches,
+                cheques: synced.cheques,
+                activeBatchId: synced.activeBatchId,
+                chequeSchedules: synced.chequeSchedules,
               }
         ),
-        auditLogs: [log, ...(prev.auditLogs || [])],
+        auditLogs: [log, ...synced.logs, ...(prev.auditLogs || [])],
       };
     });
   };
@@ -2719,17 +3409,24 @@ export default function App() {
         prev.companies.find((c) => c.id === prev.activeCompanyId) ||
         prev.companies[0];
       const defaults = getDefaultIndianBankHolidays();
-      const nextSchedules = recalculateScheduleDates(
+      const recalcSchedules = recalculateScheduleDates(
         targetComp.chequeSchedules || [],
         defaults
       );
+      const synced = syncAllSchedulesToDraftBatches({
+        company: { ...targetComp, chequeSchedules: recalcSchedules },
+        holidays: defaults,
+        now,
+        actor: currentActorName,
+        reasonLabel: 'Restored Default Indian Bank Holidays',
+      });
       const log = createAuditEntry({
         timestamp: now,
         companyId: targetComp.id,
         companyName: targetComp.profile.companyName,
         actionType: 'BANK_HOLIDAY_UPDATED',
         actor: currentActorName,
-        description: `Restored default Indian & Tamil Nadu bank holiday calendar (${defaults.length} dates) and recalculated pending scheduled cheque dates.`,
+        description: `Restored default Indian & Tamil Nadu bank holiday calendar (${defaults.length} dates) and updated Draft clearing batches.`,
       });
       return {
         ...prev,
@@ -2739,148 +3436,53 @@ export default function App() {
             : {
                 ...comp,
                 bankHolidays: defaults,
-                chequeSchedules: nextSchedules,
+                batches: synced.batches,
+                cheques: synced.cheques,
+                activeBatchId: synced.activeBatchId,
+                chequeSchedules: synced.chequeSchedules,
               }
         ),
-        auditLogs: [log, ...(prev.auditLogs || [])],
+        auditLogs: [log, ...synced.logs, ...(prev.auditLogs || [])],
       };
     });
   };
 
-  const handleSendScheduledChequesToClearing = (
-    selections: SendToClearingSelection[],
-    depositDate: string,
-    companyBankAccountId: string
-  ) => {
-    if (selections.length === 0) return;
+  const handleDeferScheduledCheque = (params: {
+    scheduleId: string;
+    scheduledChequeId: string;
+    newDate: string;
+    reason: string;
+  }): { ok: boolean; error?: string } => {
     const now = new Date().toISOString();
-    const selectionKeySet = new Set(
-      selections.map((s) => `${s.scheduleId}::${s.scheduledChequeId}`)
-    );
+    const previewRes = deferScheduledChequeInCompany({
+      company: activeCompany,
+      scheduleId: params.scheduleId,
+      scheduledChequeId: params.scheduledChequeId,
+      newDate: params.newDate,
+      reason: params.reason,
+      holidays: activeCompany.bankHolidays || [],
+      now,
+      actor: currentActorName,
+    });
+    if (!previewRes.ok) {
+      return { ok: false, error: previewRes.error };
+    }
 
     setState((prev) => {
       const targetComp =
         prev.companies.find((c) => c.id === prev.activeCompanyId) ||
         prev.companies[0];
-      const schedules = targetComp.chequeSchedules || [];
-      const bankId =
-        companyBankAccountId ||
-        targetComp.bankAccounts.find((b) => b.isDefault)?.id ||
-        targetComp.bankAccounts[0]?.id ||
-        '';
-
-      // Find an existing unlocked Clearing Batch matching depositDate + bankId
-      let targetBatch = targetComp.batches.find(
-        (b) =>
-          !b.isLocked &&
-          b.depositDate === depositDate &&
-          b.companyBankAccountId === bankId
-      );
-      let createdBatch: ClearingBatch | undefined;
-      if (!targetBatch) {
-        const nextSeq =
-          targetComp.batches.length +
-          (targetComp.id === 'comp-bharat-precision' ? 42 : 1);
-        createdBatch = {
-          id: `batch-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
-          batchRef: generateBatchRef(depositDate, nextSeq),
-          depositDate,
-          companyBankAccountId: bankId,
-          makerName: targetComp.profile.defaultMaker,
-          checkerName: targetComp.profile.defaultChecker,
-          status: 'Draft',
-          isLocked: false,
-        };
-        targetBatch = createdBatch;
-      }
-
-      const newCheques: ChequeEntry[] = [];
-      let totalAddedAmount = 0;
-
-      const nextSchedules = schedules.map((sch) => {
-        let changed = false;
-        const nextItems = (sch.cheques || []).map((item) => {
-          const key = `${sch.id}::${item.id}`;
-          if (!selectionKeySet.has(key) || item.status !== 'Scheduled') {
-            return item;
-          }
-          changed = true;
-          const newChequeId = `chq-${Date.now()}-${Math.random()
-            .toString(36)
-            .slice(2, 7)}`;
-          const chequeEntry: ChequeEntry = {
-            id: newChequeId,
-            batchId: targetBatch!.id,
-            companyBankAccountId: bankId || sch.companyBankAccountId || '',
-            chequeDate: item.originalDate,
-            chequeNumber: item.chequeNumber,
-            micrCode: sch.micrCode || '',
-            draweeBank: sch.draweeBank,
-            draweeBranch: sch.draweeBranch,
-            clearingType:
-              item.amount >= 200000
-                ? 'High-Value Clearing'
-                : 'Local CTS Clearing',
-            partyName: sch.customerName,
-            customerCode: sch.customerCode || '',
-            invoiceRef: sch.loanRefNo,
-            amount: item.amount,
-            status: 'Draft',
-            presentationCount: 1,
-            remarks:
-              sch.notes ||
-              (item.shiftReason
-                ? `Scheduled PDC (${item.shiftReason})`
-                : 'Scheduled PDC Deposit'),
-            createdAt: now,
-            updatedAt: now,
-          };
-          newCheques.push(chequeEntry);
-          totalAddedAmount += item.amount;
-          return {
-            ...item,
-            status: 'In Clearing' as ScheduledChequeStatus,
-            clearingBatchId: targetBatch!.id,
-            clearingBatchRef: targetBatch!.batchRef,
-            clearingChequeId: newChequeId,
-            sentToClearingAt: now,
-          };
-        });
-        return changed ? { ...sch, cheques: nextItems, updatedAt: now } : sch;
+      const res = deferScheduledChequeInCompany({
+        company: targetComp,
+        scheduleId: params.scheduleId,
+        scheduledChequeId: params.scheduledChequeId,
+        newDate: params.newDate,
+        reason: params.reason,
+        holidays: targetComp.bankHolidays || [],
+        now,
+        actor: currentActorName,
       });
-
-      if (newCheques.length === 0) return prev;
-
-      const newLogs: SystemAuditLogEntry[] = [];
-      if (createdBatch) {
-        newLogs.push(
-          createAuditEntry({
-            timestamp: now,
-            companyId: targetComp.id,
-            companyName: targetComp.profile.companyName,
-            batchId: createdBatch.id,
-            batchRef: createdBatch.batchRef,
-            actionType: 'BATCH_CREATED',
-            actor: currentActorName,
-            description: `Auto-created clearing batch ${createdBatch.batchRef} for ${formatIndianDate(depositDate)} from scheduled deposits.`,
-            newValue: 'Draft',
-          })
-        );
-      }
-
-      newLogs.push(
-        createAuditEntry({
-          timestamp: now,
-          companyId: targetComp.id,
-          companyName: targetComp.profile.companyName,
-          batchId: targetBatch.id,
-          batchRef: targetBatch.batchRef,
-          actionType: 'SCHEDULED_CHEQUES_SENT_TO_CLEARING',
-          actor: currentActorName,
-          description: `Sent ${newCheques.length} scheduled cheque${newCheques.length === 1 ? '' : 's'} (${formatINR(totalAddedAmount)}) to clearing batch ${targetBatch.batchRef}.`,
-          newValue: targetBatch.batchRef,
-        })
-      );
+      if (!res.ok) return prev;
 
       return {
         ...prev,
@@ -2889,15 +3491,357 @@ export default function App() {
             ? comp
             : {
                 ...comp,
-                batches: createdBatch
-                  ? [createdBatch, ...comp.batches]
-                  : comp.batches,
-                activeBatchId: targetBatch!.id,
-                cheques: [...comp.cheques, ...newCheques],
+                batches: res.batches,
+                cheques: res.cheques,
+                chequeSchedules: res.chequeSchedules,
+                activeBatchId: res.activeBatchId,
+              }
+        ),
+        auditLogs: [...res.logs, ...(prev.auditLogs || [])],
+      };
+    });
+
+    return { ok: true };
+  };
+
+  const handleHoldScheduledCheque = (params: {
+    scheduleId: string;
+    scheduledChequeId: string;
+    expectedPaymentDate?: string;
+    reason: string;
+  }): { ok: boolean; error?: string } => {
+    const now = new Date().toISOString();
+    const previewRes = holdScheduledChequeInCompany({
+      company: activeCompany,
+      scheduleId: params.scheduleId,
+      scheduledChequeId: params.scheduledChequeId,
+      expectedPaymentDate: params.expectedPaymentDate,
+      reason: params.reason,
+      now,
+      actor: currentActorName,
+    });
+    if (!previewRes.ok) {
+      return { ok: false, error: previewRes.error };
+    }
+
+    setState((prev) => {
+      const targetComp =
+        prev.companies.find((c) => c.id === prev.activeCompanyId) ||
+        prev.companies[0];
+      const res = holdScheduledChequeInCompany({
+        company: targetComp,
+        scheduleId: params.scheduleId,
+        scheduledChequeId: params.scheduledChequeId,
+        expectedPaymentDate: params.expectedPaymentDate,
+        reason: params.reason,
+        now,
+        actor: currentActorName,
+      });
+      if (!res.ok) return prev;
+
+      return {
+        ...prev,
+        companies: prev.companies.map((comp) =>
+          comp.id !== targetComp.id
+            ? comp
+            : {
+                ...comp,
+                batches: res.batches,
+                cheques: res.cheques,
+                chequeSchedules: res.chequeSchedules,
+                activeBatchId: res.activeBatchId,
+              }
+        ),
+        auditLogs: [...res.logs, ...(prev.auditLogs || [])],
+      };
+    });
+
+    return { ok: true };
+  };
+
+  const handleReleaseScheduledHold = (params: {
+    scheduleId: string;
+    scheduledChequeId: string;
+  }) => {
+    const now = new Date().toISOString();
+    setState((prev) => {
+      const targetComp =
+        prev.companies.find((c) => c.id === prev.activeCompanyId) ||
+        prev.companies[0];
+      const sch = (targetComp.chequeSchedules || []).find(
+        (s) => s.id === params.scheduleId
+      );
+      const item = sch?.cheques.find((i) => i.id === params.scheduledChequeId);
+      if (!sch || !item || item.status !== 'ON_HOLD_NETBANKING') return prev;
+
+      const updatedSch: CustomerChequeSchedule = {
+        ...sch,
+        updatedAt: now,
+        cheques: sch.cheques.map((c) =>
+          c.id !== params.scheduledChequeId
+            ? c
+            : {
+                ...c,
+                status: 'Scheduled' as ScheduledChequeStatus,
+                holdReason: undefined,
+                holdExpectedPaymentDate: undefined,
+              }
+        ),
+      };
+
+      const synced = syncSingleScheduleToDraftBatches({
+        company: targetComp,
+        schedule: updatedSch,
+        holidays: targetComp.bankHolidays || [],
+        now,
+        actor: currentActorName,
+        reasonLabel: `Hold Released — PDC #${item.chequeNumber}`,
+      });
+
+      const log = createAuditEntry({
+        timestamp: now,
+        companyId: targetComp.id,
+        companyName: targetComp.profile.companyName,
+        chequeNumber: item.chequeNumber,
+        customerName: sch.customerName,
+        actionType: 'PDC_HOLD_RELEASED',
+        actor: currentActorName,
+        description: `Released Net Banking Hold on PDC #${item.chequeNumber} (${sch.customerName}) and auto-assigned back into Draft clearing batch.`,
+        oldValue: 'ON_HOLD_NETBANKING',
+        newValue: 'In Clearing (Draft Batch)',
+      });
+
+      return {
+        ...prev,
+        companies: prev.companies.map((comp) =>
+          comp.id !== targetComp.id
+            ? comp
+            : {
+                ...comp,
+                batches: synced.batches,
+                cheques: synced.cheques,
+                activeBatchId: synced.activeBatchId,
+                chequeSchedules: (comp.chequeSchedules || []).map((s) =>
+                  s.id === sch.id ? synced.schedule : s
+                ),
+              }
+        ),
+        auditLogs: [log, ...synced.logs, ...(prev.auditLogs || [])],
+      };
+    });
+  };
+
+  const handleSettleOnHoldScheduledCheque = (params: {
+    scheduleId: string;
+    scheduledChequeId: string;
+    paymentMode: RecoveryPaymentMode;
+    utrNumber: string;
+    receivingBankAccountId: string;
+    paymentDate: string;
+    amount: number;
+    leafDisposition: 'Returned to Customer' | 'Cancelled & Filed';
+    notes?: string;
+  }): { ok: boolean; error?: string } => {
+    const sch = (activeCompany.chequeSchedules || []).find(
+      (s) => s.id === params.scheduleId
+    );
+    const item = sch?.cheques.find((i) => i.id === params.scheduledChequeId);
+    if (!sch || !item) {
+      return { ok: false, error: 'Scheduled cheque item not found.' };
+    }
+    const cleanUtr = params.utrNumber.trim();
+    if (params.paymentMode !== 'Cash' && cleanUtr.length < 4) {
+      return {
+        ok: false,
+        error: 'UTR / Bank Reference Number is required for digital settlement.',
+      };
+    }
+    if (params.paymentMode !== 'Cash') {
+      const dupInRecovery = activeCompany.cheques.some((ch) =>
+        (ch.recoveryPayments || []).some(
+          (p) =>
+            p.mode !== 'Cash' &&
+            p.refNumber?.trim().toUpperCase() === cleanUtr.toUpperCase()
+        )
+      );
+      const dupInDayBook = (activeCompany.dayBookEntries || []).some(
+        (db) => db.refNo?.trim().toUpperCase() === cleanUtr.toUpperCase()
+      );
+      if (dupInRecovery || dupInDayBook) {
+        return {
+          ok: false,
+          error: `UTR "${cleanUtr}" already exists in Day Book or Recovery Ledger.`,
+        };
+      }
+    }
+
+    const now = new Date().toISOString();
+    setState((prev) => {
+      const targetComp =
+        prev.companies.find((c) => c.id === prev.activeCompanyId) ||
+        prev.companies[0];
+
+      const bankId =
+        params.paymentMode === 'Cash'
+          ? 'CASH'
+          : params.receivingBankAccountId ||
+            sch.companyBankAccountId ||
+            targetComp.bankAccounts.find((b) => b.isDefault)?.id ||
+            targetComp.bankAccounts[0]?.id ||
+            'CASH';
+
+      const narration = `Held PDC Settled (${params.paymentMode} UTR ${cleanUtr}) — Leaf #${item.chequeNumber} (${sch.customerName})`;
+      const dbEntryId = `db-hnb-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      const dbEntry: DayBookEntry = {
+        id: dbEntryId,
+        companyBankAccountId: bankId,
+        txDate: params.paymentDate,
+        voucherType: 'Receipt',
+        direction: 'CR',
+        amount: params.amount,
+        partyName: sch.customerName,
+        narration,
+        refNo: cleanUtr || item.chequeNumber,
+        source: 'PDC_HOLD_NETBANKING',
+        linkedChequeNumber: item.chequeNumber,
+        dedupeKey: `${buildDayBookDedupeKey({
+          companyBankAccountId: bankId,
+          txDate: params.paymentDate,
+          amount: params.amount,
+          direction: 'CR',
+          narration,
+        })}|${cleanUtr || dbEntryId}`,
+        createdAt: now,
+        createdBy: currentActorName,
+      };
+
+      const nextDayBook = appendDeduplicatedDayBookEntries(
+        targetComp.dayBookEntries || [],
+        [dbEntry]
+      ).entries;
+
+      const finalStatus: ScheduledChequeStatus =
+        params.leafDisposition === 'Returned to Customer' ||
+        params.leafDisposition === 'Cancelled & Filed'
+          ? 'RECEIVED_VIA_NETBANKING'
+          : 'CANCELLED_LEAF_RETURNED';
+
+      const nextSchedules = (targetComp.chequeSchedules || []).map((s) =>
+        s.id !== params.scheduleId
+          ? s
+          : {
+              ...s,
+              updatedAt: now,
+              cheques: s.cheques.map((c) =>
+                c.id !== params.scheduledChequeId
+                  ? c
+                  : {
+                      ...c,
+                      status: finalStatus,
+                      settlementMode: params.paymentMode,
+                      settlementUtr: cleanUtr || 'CASH',
+                      settlementDate: params.paymentDate,
+                      settlementBankAccountId: bankId,
+                      physicalLeafDisposition: params.leafDisposition,
+                      settlementDayBookId: dbEntryId,
+                    }
+              ),
+            }
+      );
+
+      const log = createAuditEntry({
+        timestamp: now,
+        companyId: targetComp.id,
+        companyName: targetComp.profile.companyName,
+        chequeNumber: item.chequeNumber,
+        customerName: sch.customerName,
+        actionType: 'PDC_SETTLED_ON_HOLD',
+        actor: currentActorName,
+        description: `Settled held PDC #${item.chequeNumber} (${sch.customerName}) via ${params.paymentMode} (${formatINR(params.amount)}, Ref: ${cleanUtr}), posted CR to Day Book, and closed leaf as "${params.leafDisposition}".`,
+        oldValue: item.status,
+        newValue: `${finalStatus} (${params.leafDisposition})`,
+      });
+
+      return {
+        ...prev,
+        companies: prev.companies.map((comp) =>
+          comp.id !== targetComp.id
+            ? comp
+            : {
+                ...comp,
+                chequeSchedules: nextSchedules,
+                dayBookEntries: nextDayBook,
+              }
+        ),
+        auditLogs: [log, ...(prev.auditLogs || [])],
+      };
+    });
+
+    return { ok: true };
+  };
+
+  const handleClearCustomerFirstDueFlag = (
+    companyId: string,
+    customerKey: string
+  ) => {
+    if (currentUserRole !== 'Admin') return;
+    const now = new Date().toISOString();
+    setState((prev) => {
+      const targetComp = prev.companies.find((c) => c.id === companyId);
+      if (!targetComp) return prev;
+      let clearedPartyName = customerKey;
+      const nextCustomers = (targetComp.customers || []).map((cust) => {
+        if (getCustomerKey(cust.customerCode, cust.partyName) !== customerKey) {
+          return cust;
+        }
+        clearedPartyName = cust.partyName;
+        return {
+          ...cust,
+          firstDueBounceFlagged: false,
+          firstDueRiskClearedAt: now,
+          riskTier: 'STANDARD' as const,
+          updatedAt: now,
+        };
+      });
+
+      const nextSchedules = (targetComp.chequeSchedules || []).map((sch) => {
+        if (getCustomerKey(sch.customerCode, sch.customerName) !== customerKey) {
+          return sch;
+        }
+        return {
+          ...sch,
+          cheques: (sch.cheques || []).map((item) => ({
+            ...item,
+            isFirstDueRiskFlagged: false,
+          })),
+        };
+      });
+
+      const log = createAuditEntry({
+        timestamp: now,
+        companyId: targetComp.id,
+        companyName: targetComp.profile.companyName,
+        customerKey,
+        customerName: clearedPartyName,
+        actionType: 'FIRST_DUE_FLAG_CLEARED',
+        actor: `${currentActorName} (Admin)`,
+        description: `Admin cleared 1st-Due Bounce high-risk flag for ${clearedPartyName}.`,
+        oldValue: '1ST DUE BOUNCED',
+        newValue: 'Cleared',
+      });
+
+      return {
+        ...prev,
+        companies: prev.companies.map((comp) =>
+          comp.id !== companyId
+            ? comp
+            : {
+                ...comp,
+                customers: nextCustomers,
                 chequeSchedules: nextSchedules,
               }
         ),
-        auditLogs: [...newLogs, ...(prev.auditLogs || [])],
+        auditLogs: [log, ...(prev.auditLogs || [])],
       };
     });
   };
@@ -2991,7 +3935,9 @@ export default function App() {
     (sum, sch) =>
       sum +
       (sch.cheques || []).filter(
-        (chq) => chq.status === 'Scheduled' && chq.effectiveDate <= todayIso
+        (chq) =>
+          (chq.status === 'Scheduled' || chq.status === 'In Clearing') &&
+          chq.effectiveDate <= todayIso
       ).length,
     0
   );
@@ -3015,6 +3961,11 @@ export default function App() {
       label: 'Day Book',
       icon: BookOpen,
       count: (activeCompany.dayBookEntries || []).length,
+    },
+    {
+      id: 'eod-report',
+      label: 'EOD Report',
+      icon: ClipboardCheck,
     },
     { id: 'entry', label: 'Rapid Cheque Entry', icon: FilePlus2 },
     {
@@ -3059,6 +4010,7 @@ export default function App() {
   const moduleTitleMap: Record<ActiveModule, string> = {
     dashboard: 'Clearing Schedule & Realization Ledger',
     'day-book': 'Day Book (Bank & Cash Book) & Multi-Bank Closing Balance Tally',
+    'eod-report': 'End of Day (EOD) Report & Multi-Bank Reconciliation',
     entry: editingCheque ? 'Edit Instrument' : 'High-Speed Keyboard Cheque Entry',
     schedules: 'Customer PDC / EMI Cheque Schedule & Daily Deposit Planner',
     customers: 'Customer Profiles, Document Vault & WhatsApp Sharing',
@@ -3376,6 +4328,10 @@ export default function App() {
               corporateCheckerPassword={
                 activeCompany.profile.checkerPassword || 'TREASURY2026'
               }
+              maxPresentationsAllowed={
+                activeCompany.profile.maxPresentationsAllowed ?? 2
+              }
+              reconciledStatements={activeCompany.reconciledStatements || []}
               onSelectBatch={handleSelectBatch}
               onCreateBatch={handleCreateBatch}
               onUpdateBatch={handleUpdateBatch}
@@ -3420,9 +4376,8 @@ export default function App() {
               )}
               chequeSchedules={activeCompany.chequeSchedules || []}
               bankHolidays={activeCompany.bankHolidays || []}
-              onSendScheduledChequesToClearing={
-                handleSendScheduledChequesToClearing
-              }
+              onDeferScheduledCheque={handleDeferScheduledCheque}
+              onHoldScheduledCheque={handleHoldScheduledCheque}
               onNavigateSchedules={() => setActiveModule('schedules')}
             />
           )}
@@ -3436,11 +4391,30 @@ export default function App() {
               batches={activeCompany.batches}
               customers={activeCompany.customers || []}
               dayBookEntries={activeCompany.dayBookEntries || []}
+              reconciledStatements={activeCompany.reconciledStatements || []}
               onAddManualEntry={handleAddManualDayBookEntry}
               onDeleteEntry={handleDeleteDayBookEntry}
               onUpdateBankAccount={handleUpdateBankAccount}
               onQuickAddBankAccount={handleAddBankAccount}
               onConfirmReconcile={handleReconcileReturnedCheques}
+            />
+          )}
+
+          {activeModule === 'eod-report' && (
+            <EodReportView
+              key={activeCompany.id}
+              company={activeCompany}
+              currentUserRole={currentUserRole}
+              currentActorName={currentActorName}
+              auditLogs={state.auditLogs || []}
+              onQuickCollectMemo={(companyId, cheque) =>
+                handleMarkOverdueChequeCollected(companyId, cheque.id)
+              }
+              onOpenRecoveryModal={(companyId, cheque) =>
+                setEodRecoveryTarget({ companyId, cheque })
+              }
+              onCloseAndLockEod={handleCloseAndLockEod}
+              onLogPdfExport={handleLogPdfExport}
             />
           )}
 
@@ -3452,11 +4426,17 @@ export default function App() {
               bankAccounts={activeCompany.bankAccounts}
               customers={activeCompany.customers || []}
               cheques={activeCompany.cheques}
+              dayBookEntries={activeCompany.dayBookEntries || []}
+              batches={activeCompany.batches}
               holidays={activeCompany.bankHolidays || []}
               onSaveSchedule={handleSaveSchedule}
               onDeleteSchedule={handleDeleteSchedule}
               onOpenBankHolidays={() => setShowBankHolidayDrawer(true)}
-              onSendToClearingBatch={handleSendScheduledChequesToClearing}
+              onDeferScheduledCheque={handleDeferScheduledCheque}
+              onHoldScheduledCheque={handleHoldScheduledCheque}
+              onReleaseScheduledHold={handleReleaseScheduledHold}
+              onSettleHoldNetBanking={handleSettleOnHoldScheduledCheque}
+              onLogPdfExport={handleLogPdfExport}
             />
           )}
 
@@ -3472,6 +4452,9 @@ export default function App() {
               onSaveCustomerProfile={(profile) =>
                 handleSaveCustomerProfile(activeCompany.id, profile)
               }
+              onClearFirstDueFlag={(customerKey) =>
+                handleClearCustomerFirstDueFlag(activeCompany.id, customerKey)
+              }
               onUploadDocuments={(docs) =>
                 handleUploadCustomerDocuments(activeCompany.id, docs)
               }
@@ -3481,6 +4464,7 @@ export default function App() {
               onRecordDocumentShare={(params) =>
                 handleRecordDocumentShare(activeCompany.id, params)
               }
+              onLogPdfExport={handleLogPdfExport}
             />
           )}
 
@@ -3510,6 +4494,7 @@ export default function App() {
               batches={activeCompany.batches}
               activeBatchId={activeCompany.activeBatchId}
               cheques={activeCompany.cheques}
+              onLogPdfExport={handleLogPdfExport}
             />
           )}
 
@@ -3553,6 +4538,7 @@ export default function App() {
                 setReturnAckScope('all');
                 setActiveModule('return-ack');
               }}
+              onLogPdfExport={handleLogPdfExport}
             />
           )}
 
@@ -3602,6 +4588,29 @@ export default function App() {
         <AddCompanyModal
           onCreateCompany={handleCreateCompany}
           onClose={() => setShowAddCompanyModal(false)}
+        />
+      )}
+
+      {eodRecoveryTarget && (
+        <RecoveryActionModal
+          cheque={eodRecoveryTarget.cheque}
+          batches={activeCompany.batches}
+          bankAccounts={activeCompany.bankAccounts}
+          activeBatchId={activeCompany.activeBatchId}
+          maxPresentationsAllowed={
+            activeCompany.profile.maxPresentationsAllowed ?? 2
+          }
+          existingCheques={activeCompany.cheques}
+          existingDayBookEntries={activeCompany.dayBookEntries || []}
+          onClose={() => setEodRecoveryTarget(null)}
+          onSubmit={(submission: RecoveryActionSubmission) => {
+            handleExecuteRecoveryAction(
+              eodRecoveryTarget.companyId,
+              eodRecoveryTarget.cheque.id,
+              submission
+            );
+            setEodRecoveryTarget(null);
+          }}
         />
       )}
 

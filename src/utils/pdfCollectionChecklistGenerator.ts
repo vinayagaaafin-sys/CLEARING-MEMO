@@ -99,8 +99,14 @@ export function generateBankCollectionChecklistPDF(params: {
   companyLabel: string;
   groups: BankChecklistGroup[];
   generatedDate: string;
+  includeChequeNumber?: boolean;
 }): { filename: string; blobUrl: string } {
-  const { companyLabel, groups, generatedDate } = params;
+  const {
+    companyLabel,
+    groups,
+    generatedDate,
+    includeChequeNumber = true,
+  } = params;
 
   const pdf = new jsPDF({
     orientation: 'portrait',
@@ -114,15 +120,25 @@ export function generateBankCollectionChecklistPDF(params: {
   const WIDTH = RIGHT - LEFT; // 186mm
   const PAGE_BOTTOM = 278;
 
-  const COLS = [
-    { label: 'Pick', x: 12, w: 9, align: 'center' as const },
-    { label: 'S.No', x: 21, w: 9, align: 'center' as const },
-    { label: 'Chq No.', x: 30, w: 20, align: 'left' as const },
-    { label: 'Chq Date', x: 50, w: 21, align: 'left' as const },
-    { label: 'Customer / Party Name', x: 71, w: 46, align: 'left' as const },
-    { label: 'Amount (Rs.)', x: 117, w: 30, align: 'right' as const },
-    { label: 'Return Reason', x: 147, w: 51, align: 'left' as const },
-  ];
+  const COLS = includeChequeNumber
+    ? [
+        { key: 'pick', label: 'Pick', x: 12, w: 9, align: 'center' as const },
+        { key: 'sno', label: 'S.No', x: 21, w: 9, align: 'center' as const },
+        { key: 'chqno', label: 'Chq No.', x: 30, w: 20, align: 'left' as const },
+        { key: 'date', label: 'Chq Date', x: 50, w: 21, align: 'left' as const },
+        { key: 'party', label: 'Customer / Party Name', x: 71, w: 46, align: 'left' as const },
+        { key: 'amount', label: 'Amount (Rs.)', x: 117, w: 30, align: 'right' as const },
+        { key: 'reason', label: 'Return Reason', x: 147, w: 51, align: 'left' as const },
+      ]
+    : [
+        { key: 'pick', label: 'Pick', x: 12, w: 9, align: 'center' as const },
+        { key: 'sno', label: 'S.No', x: 21, w: 9, align: 'center' as const },
+        { key: 'date', label: 'Chq Date', x: 30, w: 23, align: 'left' as const },
+        { key: 'party', label: 'Customer / Party Name', x: 53, w: 58, align: 'left' as const },
+        { key: 'amount', label: 'Amount (Rs.)', x: 111, w: 30, align: 'right' as const },
+        { key: 'reason', label: 'Return Reason', x: 141, w: 57, align: 'left' as const },
+      ];
+  const colByKey = new Map(COLS.map((c) => [c.key, c]));
 
   let y = 14;
   let pageNo = 1;
@@ -247,12 +263,19 @@ export function generateBankCollectionChecklistPDF(params: {
 
     drawTableHeader();
 
+    const snoCol = colByKey.get('sno')!;
+    const chqNoCol = colByKey.get('chqno');
+    const dateCol = colByKey.get('date')!;
+    const partyCol = colByKey.get('party')!;
+    const amountCol = colByKey.get('amount')!;
+    const reasonCol = colByKey.get('reason')!;
+
     grp.items.forEach((entry, idx) => {
       const chq = entry.cheque;
       const reasonStr = asciiSafe(chq.bounceReason || 'Reason Not Specified');
       pdf.setFont('helvetica', 'normal');
       pdf.setFontSize(6.8);
-      const reasonLines = pdf.splitTextToSize(reasonStr, 48).slice(0, 2);
+      const reasonLines = pdf.splitTextToSize(reasonStr, reasonCol.w - 3.5).slice(0, 2);
       const rowH = Math.max(8.5, reasonLines.length * 3.3 + 2.8);
 
       if (y + rowH > PAGE_BOTTOM) {
@@ -280,37 +303,47 @@ export function generateBankCollectionChecklistPDF(params: {
       pdf.setFont('courier', 'normal');
       pdf.setFontSize(7.2);
       pdf.setTextColor(71, 85, 105);
-      pdf.text(String(idx + 1), 25.5, y + 5, { align: 'center' });
+      pdf.text(String(idx + 1), snoCol.x + snoCol.w / 2, y + 5, { align: 'center' });
 
-      // Cheque No
-      pdf.setFont('courier', 'bold');
-      pdf.setTextColor(15, 23, 42);
-      pdf.text(asciiSafe(chq.chequeNumber), 31.5, y + 5);
+      // Cheque No (when enabled)
+      if (chqNoCol) {
+        pdf.setFont('courier', 'bold');
+        pdf.setTextColor(15, 23, 42);
+        pdf.text(asciiSafe(chq.chequeNumber), chqNoCol.x + 1.5, y + 5);
+      }
 
       // Cheque Date
       pdf.setFont('courier', 'normal');
-      pdf.text(formatIndianDate(chq.chequeDate), 51.5, y + 5);
+      pdf.setTextColor(15, 23, 42);
+      pdf.text(formatIndianDate(chq.chequeDate), dateCol.x + 1.5, y + 5);
 
       // Party Name
+      const partyMaxW = partyCol.w - 3.5;
       pdf.setFont('helvetica', 'bold');
       pdf.setFontSize(7.2);
-      pdf.text(fitText(pdf, chq.partyName, 43), 72.5, y + 3.9);
+      pdf.text(fitText(pdf, chq.partyName, partyMaxW), partyCol.x + 1.5, y + 3.9);
       pdf.setFont('helvetica', 'normal');
       pdf.setFontSize(6.4);
       pdf.setTextColor(100, 116, 139);
-      pdf.text(fitText(pdf, `${chq.draweeBank} · ${entry.batchRef}`, 43), 72.5, y + 7);
+      pdf.text(
+        fitText(pdf, `${chq.draweeBank} · ${entry.batchRef}`, partyMaxW),
+        partyCol.x + 1.5,
+        y + 7
+      );
 
       // Amount
       pdf.setFont('courier', 'bold');
       pdf.setFontSize(7.4);
       pdf.setTextColor(15, 23, 42);
-      pdf.text(formatINR(chq.amount, false), 145, y + 5, { align: 'right' });
+      pdf.text(formatINR(chq.amount, false), amountCol.x + amountCol.w - 2, y + 5, {
+        align: 'right',
+      });
 
       // Return Reason
       pdf.setFont('helvetica', 'bold');
       pdf.setFontSize(6.8);
       pdf.setTextColor(153, 27, 27);
-      pdf.text(reasonLines, 148.5, y + 3.9);
+      pdf.text(reasonLines, reasonCol.x + 1.5, y + 3.9);
 
       y += rowH;
     });
@@ -338,7 +371,8 @@ export function generateBankCollectionChecklistPDF(params: {
   );
 
   const safeDate = generatedDate.replace(/[^0-9-]/g, '');
-  const filename = `Bank_Collection_Checklist_${safeDate}.pdf`;
+  const chqSuffix = includeChequeNumber ? '' : '_WithoutChqNo';
+  const filename = `Bank_Collection_Checklist_${safeDate}${chqSuffix}.pdf`;
   const blob = pdf.output('blob');
   const blobUrl = URL.createObjectURL(blob);
   pdf.save(filename);

@@ -509,7 +509,7 @@ export function SettingsView({
                   className="w-full px-3 py-2 text-sm border border-[#D9E2EC] rounded-md text-[#243B53] focus:outline-none focus:ring-2 focus:ring-[#14B8A6]/30 focus:border-[#176B87]"
                 />
               </div>
-              <div className="md:col-span-2">
+              <div>
                 <label className="block text-xs font-medium text-[#243B53] mb-1">
                   Maker / Checker Batch Bypass Password
                 </label>
@@ -527,6 +527,32 @@ export function SettingsView({
                 />
                 <p className="text-[11px] text-[#627D98] mt-1">
                   Required to unlock a locked clearing batch from read-only mode on the Dashboard.
+                </p>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-[#243B53] mb-1">
+                  Max Cheque Presentations Before Deposit Lock
+                </label>
+                <input
+                  type="number"
+                  min={1}
+                  max={5}
+                  value={draftProfile.maxPresentationsAllowed ?? 2}
+                  onChange={(e) => {
+                    const parsed = Math.max(
+                      1,
+                      Math.min(5, Math.floor(Number(e.target.value) || 2))
+                    );
+                    setDraftProfile({
+                      ...draftProfile,
+                      maxPresentationsAllowed: parsed,
+                    });
+                  }}
+                  className="w-full max-w-[160px] px-3 py-2 text-sm font-mono-num border border-[#D9E2EC] rounded-md text-[#243B53] focus:outline-none focus:ring-2 focus:ring-[#14B8A6]/30 focus:border-[#176B87]"
+                />
+                <p className="text-[11px] text-[#627D98] mt-1">
+                  Hard-locks a returned cheque against re-deposit once bounced this many times (default: 2).
                 </p>
               </div>
 
